@@ -3,7 +3,7 @@
 use chrono::{Datelike, NaiveDate};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Margin, Rect, RichText, Rounding, Sense, Shape, Stroke, Ui};
 
-use crate::theme::{mix, Theme};
+use crate::theme::Theme;
 
 pub fn fmt_dur(secs: i64) -> String {
     let s = secs.max(0);
@@ -160,8 +160,7 @@ pub fn simple_bars(ui: &mut Ui, th: &Theme, data: &[(String, i64)], color: Color
         let h = avail * *v as f32 / max;
         painter.rect_filled(Rect::from_min_size(pos2(x, base - avail), vec2(bw, avail)), Rounding::same(3.0), th.cell());
         if *v > 0 {
-            let t = *v as f32 / max;
-            painter.rect_filled(Rect::from_min_size(pos2(x, base - h), vec2(bw, h)), Rounding::same(3.0), mix(color, th.accent, 0.0 + 0.0 * t));
+            painter.rect_filled(Rect::from_min_size(pos2(x, base - h), vec2(bw, h)), Rounding::same(3.0), color);
         }
         if i % label_every.max(1) == 0 {
             painter.text(pos2(x + bw / 2.0, base + 4.0), Align2::CENTER_TOP, label, FontId::proportional(11.0), th.muted);
