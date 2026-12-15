@@ -1,7 +1,7 @@
 //! Background thread: once per second it asks Windows which window is in front,
-//! finds that program's exe, and adds one second to it. Idle time is not counted.
-//! Results are written to the database every 30 seconds to keep disk writes low.
-//! This thread keeps running even when the window is hidden in the system tray.
+//! finds that program, and records time, game sessions and hourly activity.
+//! Idle time is not counted. Data is written every 30 seconds.
+//! The thread keeps running while the window is hidden in the system tray.
 
 use chrono::{Local, Timelike};
 use eframe::egui;
@@ -27,7 +27,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::db::Db;
-use crate::detect::{display_name, exe_key};
+use crate::detect::{clean_stem, exe_key, is_system_exe};
+
+/// A program with no foreground time for this long counts as closed (a new run is a new session).
+pub const SESSION_GRACE_SECS: i64 = 300;
+
+/// The program being played/used right now, shown as "Running" in the UI.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiveSession {
+    pub key: String,
+    pub start: i64,
+}
 
 /// State shared between the tracker thread, the UI and the tray menu.
 pub struct TrackerState {
@@ -38,6 +48,7 @@ pub struct TrackerState {
     pub total_limit_secs: AtomicU64, // 0 = no limit
     pub limit_popup: AtomicBool,
     pub current: Mutex<String>,
+    pub live: Mutex<Option<LiveSession>>,
 }
 
 impl TrackerState {
@@ -50,14 +61,25 @@ impl TrackerState {
             total_limit_secs: AtomicU64::new(0),
             limit_popup: AtomicBool::new(true),
             current: Mutex::new(String::from("-")),
+            live: Mutex::new(None),
         }
     }
 }
 
-struct Pending {
+struct Usage {
     path: String,
+    exe: String,
     secs: i64,
     fullscreen: bool,
+}
+
+struct Sess {
+    path: String,
+    exe: String,
+    day: String,
+    start: i64,
+    last: i64,
+    row: Option<i64>,
 }
 
 struct Snapshot {
@@ -75,26 +97,27 @@ pub fn spawn(db_path: PathBuf, state: Arc<TrackerState>, ctx: egui::Context) {
             }
         };
 
-        // Keyed by (day, exe) so a flush right after midnight never mixes two days.
-        let mut pending: HashMap<(String, String), Pending> = HashMap::new();
+        let mut usage: HashMap<(String, String), Usage> = HashMap::new(); // (day, key)
         let mut hours: HashMap<(String, u32), i64> = HashMap::new();
-        let mut ignored: HashSet<String> = db.ignored_exes().into_iter().collect();
+        let mut sessions: HashMap<String, Sess> = HashMap::new(); // key -> open session
+        let mut ignored: HashSet<String> = db.ignored_keys().into_iter().collect();
         let mut alerted = (String::new(), String::new());
         let mut ticks = 0u32;
 
-        // Don't pop up an alert at launch for a limit that was already passed earlier today.
         check_limits(&db, &state, &Local::now().format("%Y-%m-%d").to_string(), &mut alerted, true);
 
         loop {
             thread::sleep(Duration::from_secs(1));
 
             if state.quit.load(Ordering::Relaxed) {
-                flush(&db, &mut pending, &mut hours);
+                flush(&db, &mut usage, &mut hours, &mut sessions);
                 std::process::exit(0);
             }
 
             let now = Local::now();
+            let ts = now.timestamp();
             let day = now.format("%Y-%m-%d").to_string();
+            let mut live: Option<LiveSession> = None;
 
             let label = if state.paused.load(Ordering::Relaxed) {
                 "Paused".to_string()
@@ -102,57 +125,94 @@ pub fn spawn(db_path: PathBuf, state: Arc<TrackerState>, ctx: egui::Context) {
                 "Idle".to_string()
             } else if let Some(snap) = foreground() {
                 let exe = exe_key(&snap.path);
-                let name = display_name(&snap.path, &exe);
-                if ignored.contains(&exe) {
+                let key = snap.path.to_lowercase();
+                let name = clean_stem(&exe);
+                if is_system_exe(&exe) {
+                    "-".to_string()
+                } else if ignored.contains(&key) || ignored.contains(&exe) {
                     format!("{name} (not tracked)")
                 } else {
-                    let entry = pending.entry((day.clone(), exe)).or_insert_with(|| Pending {
+                    let u = usage.entry((day.clone(), key.clone())).or_insert_with(|| Usage {
                         path: snap.path.clone(),
+                        exe: exe.clone(),
                         secs: 0,
                         fullscreen: false,
                     });
-                    entry.secs += 1;
-                    entry.fullscreen |= snap.fullscreen;
+                    u.secs += 1;
+                    u.fullscreen |= snap.fullscreen;
                     *hours.entry((day.clone(), now.hour())).or_insert(0) += 1;
+
+                    let s = sessions.entry(key.clone()).or_insert_with(|| Sess {
+                        path: snap.path.clone(),
+                        exe: exe.clone(),
+                        day: day.clone(),
+                        start: ts,
+                        last: ts,
+                        row: None,
+                    });
+                    s.last = ts;
+                    live = Some(LiveSession { key, start: s.start });
                     name
                 }
             } else {
                 "-".to_string()
             };
 
+            if let Ok(mut l) = state.live.lock() {
+                *l = live;
+            }
             if let Ok(mut cur) = state.current.lock() {
                 *cur = label;
             }
 
             ticks += 1;
             if ticks >= 30 {
-                flush(&db, &mut pending, &mut hours);
-                ignored = db.ignored_exes().into_iter().collect();
+                flush(&db, &mut usage, &mut hours, &mut sessions);
+                ignored = db.ignored_keys().into_iter().collect();
                 check_limits(&db, &state, &day, &mut alerted, false);
                 ticks = 0;
-                ctx.request_repaint(); // refresh the UI / tray tooltip if it is visible
+                ctx.request_repaint();
             }
         }
     });
 }
 
-fn flush(db: &Db, pending: &mut HashMap<(String, String), Pending>, hours: &mut HashMap<(String, u32), i64>) {
-    if pending.is_empty() && hours.is_empty() {
+fn flush(
+    db: &Db,
+    usage: &mut HashMap<(String, String), Usage>,
+    hours: &mut HashMap<(String, u32), i64>,
+    sessions: &mut HashMap<String, Sess>,
+) {
+    if usage.is_empty() && hours.is_empty() && sessions.is_empty() {
         return;
     }
+    let now = Local::now().timestamp();
     db.begin();
-    for ((day, exe), p) in pending.drain() {
-        if let Ok(id) = db.ensure_app(&exe, &p.path) {
-            if p.fullscreen {
+    for ((day, _), u) in usage.drain() {
+        if let Ok(id) = db.ensure_app(&u.exe, &u.path) {
+            if u.fullscreen {
                 let _ = db.mark_suggested(id);
             }
-            let _ = db.add_usage(&day, id, p.secs);
+            let _ = db.add_usage(&day, id, u.secs);
         }
     }
     for ((day, hour), secs) in hours.drain() {
         let _ = db.add_hourly(&day, hour, secs);
     }
+    for s in sessions.values_mut() {
+        let Ok(id) = db.ensure_app(&s.exe, &s.path) else {
+            continue;
+        };
+        match s.row {
+            None => s.row = db.add_session(id, &s.day, s.start, s.last).ok(),
+            Some(rid) => {
+                let _ = db.end_session(rid, s.last);
+            }
+        }
+    }
     db.commit();
+    // Sessions that have been quiet for a while are finished; their rows already hold the end time.
+    sessions.retain(|_, s| now - s.last <= SESSION_GRACE_SECS);
 }
 
 /// Pops up a native Windows message box once per day when a daily limit is passed.
