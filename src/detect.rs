@@ -1,5 +1,5 @@
 //! Helpers that work out an app's identity and whether it looks like a game.
-//! Everything here is pure string logic, so it's easy to test and extend.
+//! Pure string logic, so it is easy to test and extend.
 
 /// Folder fragments that almost always mean "this is an installed game".
 const GAME_MARKERS: &[&str] = &[
@@ -10,29 +10,29 @@ const GAME_MARKERS: &[&str] = &[
     "\\ea games\\",
     "\\xboxgames\\",
     "\\epic games\\",
+    "\\riot games\\",
+    "\\rockstar games\\",
+    "\\origin games\\",
 ];
 
-/// The file name part of a path, lowercased. Used as the unique key for an app.
-/// "C:\Games\Hades\Hades.exe" -> "hades.exe"
+/// Folder fragments that look like game folders but are launchers/clients.
+const NOT_GAME_MARKERS: &[&str] = &["\\epic games\\launcher\\", "\\riot client\\"];
+
+/// File name part of a path, lowercased. "C:\Games\Hades\Hades.exe" -> "hades.exe"
 pub fn exe_key(path: &str) -> String {
-    path.rsplit(['\\', '/'])
-        .next()
-        .unwrap_or(path)
-        .to_lowercase()
+    path.rsplit(['\\', '/']).next().unwrap_or(path).to_lowercase()
 }
 
-/// True if the install path looks like a game library (Steam, Epic, GOG, EA, Xbox...).
+/// True if the install path looks like a game library.
 pub fn is_game_path(path: &str) -> bool {
     let p = path.to_lowercase().replace('/', "\\");
-    // The Epic Games *launcher* lives under "Epic Games\Launcher" - it isn't a game.
-    if p.contains("\\epic games\\launcher\\") {
+    if NOT_GAME_MARKERS.iter().any(|m| p.contains(m)) {
         return false;
     }
     GAME_MARKERS.iter().any(|m| p.contains(m))
 }
 
-/// A friendly name. For Steam installs we use the game's folder name
-/// ("...\steamapps\common\Hades\Hades.exe" -> "Hades"), otherwise the exe name.
+/// Friendly name. Steam installs use the game's folder name, otherwise the exe name.
 pub fn display_name(path: &str, exe: &str) -> String {
     let parts: Vec<&str> = path.split(['\\', '/']).collect();
     if let Some(i) = parts.iter().position(|p| p.eq_ignore_ascii_case("common")) {
@@ -63,15 +63,13 @@ mod tests {
         assert!(is_game_path(r"D:\SteamLibrary\steamapps\common\Hades\Hades.exe"));
         assert!(is_game_path(r"C:\Program Files\Epic Games\Fortnite\FortniteGame.exe"));
         assert!(!is_game_path(r"C:\Program Files\Epic Games\Launcher\Portal\Binaries\EpicGamesLauncher.exe"));
+        assert!(!is_game_path(r"C:\Riot Games\Riot Client\RiotClientServices.exe"));
         assert!(!is_game_path(r"C:\Program Files\Google\Chrome\chrome.exe"));
     }
 
     #[test]
     fn steam_games_use_folder_name() {
-        assert_eq!(
-            display_name(r"D:\SteamLibrary\steamapps\common\Hades\Hades.exe", "hades.exe"),
-            "Hades"
-        );
+        assert_eq!(display_name(r"D:\SteamLibrary\steamapps\common\Hades\Hades.exe", "hades.exe"), "Hades");
         assert_eq!(display_name(r"C:\Tools\notepad.exe", "notepad.exe"), "Notepad");
     }
 }
