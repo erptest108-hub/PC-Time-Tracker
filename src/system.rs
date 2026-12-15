@@ -63,7 +63,7 @@ pub fn set_autostart(on: bool, minimized: bool) -> std::io::Result<()> {
         if minimized {
             cmd.push_str(" --minimized");
         }
-        key.set_value(RUN_VALUE, &cmd.as_str())
+        key.set_value(RUN_VALUE, &cmd)
     } else {
         match key.delete_value(RUN_VALUE) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),

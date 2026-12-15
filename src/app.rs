@@ -691,7 +691,7 @@ impl App {
         ui.columns(2, |c| {
             // ---- calendar
             card(&mut c[0], &th, |ui| {
-                let offset = if self.cfg.week_monday { first.weekday().num_days_from_monday() } else { first.weekday().num_days_from_sunday() } as usize;
+                let offset = (if self.cfg.week_monday { first.weekday().num_days_from_monday() } else { first.weekday().num_days_from_sunday() }) as usize;
                 let names = if self.cfg.week_monday { ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"] } else { ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] };
                 let gap = 5.0;
                 let cw = ((ui.available_width() - gap * 6.0) / 7.0).floor().max(30.0);
@@ -768,7 +768,7 @@ impl App {
             section_title(ui, &th, "Past year at a glance");
             ui.label(RichText::new("Darker = more screen time. Click any square to open that day.").small().color(th.muted));
             ui.add_space(6.0);
-            let idx_of = |d: NaiveDate| if self.cfg.week_monday { d.weekday().num_days_from_monday() } else { d.weekday().num_days_from_sunday() } as i64;
+            let idx_of = |d: NaiveDate| -> i64 { (if self.cfg.week_monday { d.weekday().num_days_from_monday() } else { d.weekday().num_days_from_sunday() }) as i64 };
             let start = today - CDur::days(idx_of(today) + 52 * 7);
             let cols = 53.0;
             let gap = 2.0;
@@ -950,11 +950,8 @@ impl App {
             });
         });
         if self.theme != before {
-            if self.theme.name == before.name && !(self.theme.rounding != before.rounding && false) {
-                // edited by hand (not a preset click): mark as custom unless the reset/random already renamed it
-                if self.theme.name != "Midnight" && self.theme.name != "Surprise" {
-                    self.theme.name = "Custom".to_string();
-                }
+            if self.theme.name == before.name {
+                self.theme.name = "Custom".to_string(); // edited by hand
             }
             self.save_theme(&ctx);
         }
@@ -1134,19 +1131,18 @@ impl App {
             }
         }
 
-        if let Some((msg, t)) = &self.toast {
-            if t.elapsed() < Duration::from_millis(3800) {
-                let msg = msg.clone();
-                egui::Area::new(egui::Id::new("toast")).anchor(Align2::RIGHT_BOTTOM, [-20.0, -20.0]).show(ctx, |ui| {
-                    card_with(ui, &th, 12.0, |ui| {
-                        ui.set_max_width(360.0);
-                        ui.label(RichText::new(msg).color(th.text));
-                    });
+        let expired = self.toast.as_ref().map(|(_, t)| t.elapsed() >= Duration::from_millis(3800)).unwrap_or(false);
+        if expired {
+            self.toast = None;
+        }
+        if let Some((msg, _)) = self.toast.clone() {
+            egui::Area::new(egui::Id::new("toast")).anchor(Align2::RIGHT_BOTTOM, [-20.0, -20.0]).show(ctx, |ui| {
+                card_with(ui, &th, 12.0, |ui| {
+                    ui.set_max_width(360.0);
+                    ui.label(RichText::new(msg).color(th.text));
                 });
-                ctx.request_repaint_after(Duration::from_millis(500));
-            } else {
-                self.toast = None;
-            }
+            });
+            ctx.request_repaint_after(Duration::from_millis(500));
         }
     }
 }
