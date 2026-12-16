@@ -305,54 +305,133 @@ impl App {
 
     fn sidebar(&mut self, ctx: &egui::Context) {
         let th = self.theme.clone();
+        let has_backdrop = crate::fx::has_custom_backdrop(&self.lib.fx);
+        let side_fill = if has_backdrop {
+            Color32::from_rgba_unmultiplied(th.side.r(), th.side.g(), th.side.b(), 218)
+        } else {
+            th.side
+        };
         egui::SidePanel::left("nav")
-            .exact_width(224.0)
+            .exact_width(228.0)
             .resizable(false)
-            .frame(egui::Frame::none().fill(if self.lib.fx.bg.is_some() { Color32::from_rgba_unmultiplied(th.side.r(), th.side.g(), th.side.b(), 210) } else { th.side }).inner_margin(Margin::same(14.0)))
+            .frame(egui::Frame::none().fill(side_fill).inner_margin(Margin::same(14.0)))
             .show(ctx, |ui| {
+                let time = ui.input(|i| i.time) as f32;
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("◔").size(30.0).color(th.accent));
+                    let (logo_rect, _) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
+                    crate::media::paint_app_logo(
+                        ui.painter(),
+                        logo_rect.center(),
+                        15.0,
+                        th.accent,
+                        th.game,
+                        time,
+                        self.lib.fx.animate,
+                    );
+                    ui.add_space(6.0);
                     ui.vertical(|ui| {
                         ui.label(RichText::new("PC Time").size(16.0).strong().color(th.text));
                         ui.label(RichText::new("Tracker").size(12.0).color(th.muted));
                     });
                 });
-                ui.add_space(18.0);
+                ui.add_space(10.0);
 
-                for tab in Tab::ALL {
-                    if nav_item(ui, &th, &format!("{}   {}", tab.icon(), tab.title()), self.tab == tab) {
-                        self.tab = tab;
+                // Quick Switcher trigger pill (Ctrl+K)
+                if ui
+                    .add_sized(
+                        [ui.available_width(), 30.0],
+                        egui::Button::new(RichText::new("🔍 Quick Jump   Ctrl+K").small().color(th.muted))
+                            .fill(th.cell())
+                            .stroke(Stroke::new(1.0_f32, th.border())),
+                    )
+                    .clicked()
+                {
+                    let quick_open_id = egui::Id::new("quick_switcher_open");
+                    let quick_q_id = egui::Id::new("quick_switcher_query");
+                    ctx.data_mut(|d| {
+                        d.insert_temp(quick_open_id, true);
+                        d.insert_temp(quick_q_id, String::new());
+                    });
+                }
+                ui.add_space(12.0);
+
+                for (idx, tab) in Tab::ALL.iter().enumerate() {
+                    if nav_item(
+                        ui,
+                        &th,
+                        idx,
+                        &format!("{}   {}", tab.icon(), tab.title()),
+                        self.tab == *tab,
+                        self.lib.fx.animate,
+                    ) {
+                        self.tab = *tab;
                         self.refresh();
                     }
                 }
 
                 ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
                     let paused = self.state.paused.load(Ordering::Relaxed);
-                    let (dot, text) = if paused {
-                        (UP, "Paused".to_string())
-                    } else if let Some(l) = &self.live {
-                        let name = self
-                            .rows
-                            .iter()
-                            .find(|r| r.key == l.key)
-                            .map(|r| r.name.clone())
-                            .unwrap_or_else(|| "Playing".to_string());
-                        (GOOD, name)
-                    } else {
-                        let cur = self.state.current.lock().map(|s| s.clone()).unwrap_or_default();
-                        (th.muted, if cur == "-" { "Nothing tracked".to_string() } else { cur })
-                    };
+                    let live_row = self.live.as_ref().and_then(|l| self.rows.iter().find(|r| r.key == l.key)).cloned();
                     let (g, a) = self.day_total(Local::now().date_naive());
-                    card_with(ui, &th, 12.0, |ui| {
+                    let fx = &self.lib.fx;
+
+                    card_with(ui, &th, 10.0, |ui| {
+                        // Discord-style User Profile + Avatar Decoration + Status Dot
                         ui.horizontal(|ui| {
-                            let (rect, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
-                            ui.painter().circle_filled(rect.center(), 5.0, dot);
-                            ui.add(egui::Label::new(RichText::new(text).strong().color(th.text)).truncate());
+                            let (av_rect, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
+                            let center = av_rect.center();
+                            ui.painter().circle_filled(center, 14.0, mix(th.accent, th.card, 0.35));
+                            match fx.avatar_ring {
+                                crate::fx::AvatarRing::None => {}
+                                crate::fx::AvatarRing::Nitro => {
+                                    ui.painter().circle_stroke(center, 15.5, Stroke::new(2.0_f32, Color32::from_rgb(168, 85, 247)));
+                                }
+                                crate::fx::AvatarRing::Cyber => {
+                                    ui.painter().circle_stroke(center, 15.5, Stroke::new(2.0_f32, Color32::from_rgb(56, 189, 248)));
+                                }
+                                crate::fx::AvatarRing::Gold => {
+                                    ui.painter().circle_stroke(center, 15.5, Stroke::new(2.0_f32, Color32::GOLD));
+                                }
+                            }
+                            ui.painter().text(
+                                center,
+                                Align2::CENTER_CENTER,
+                                crate::library::initials(&fx.profile_name),
+                                FontId::proportional(11.5),
+                                Color32::WHITE,
+                            );
+                            let badge_pos = av_rect.right_bottom() - vec2(5.0, 5.0);
+                            ui.painter().circle_filled(badge_pos, 5.5, th.card);
+                            let status_col = if paused { UP } else { fx.user_status.color() };
+                            ui.painter().circle_filled(badge_pos, 4.0, status_col);
+
+                            ui.vertical(|ui| {
+                                ui.add(egui::Label::new(RichText::new(&fx.profile_name).strong().color(th.text)).truncate());
+                                let sub = if paused {
+                                    "Tracking paused".to_string()
+                                } else if let Some(ref r) = live_row {
+                                    format!("Playing {}", r.name)
+                                } else if !fx.custom_status.trim().is_empty() {
+                                    fx.custom_status.clone()
+                                } else {
+                                    fx.user_status.label().to_string()
+                                };
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(sub)
+                                            .small()
+                                            .color(if live_row.is_some() && !paused { GOOD } else { th.muted }),
+                                    )
+                                    .truncate(),
+                                );
+                            });
                         });
+
+                        ui.add_space(4.0);
                         ui.label(RichText::new(format!("Today: {}", fmt_dur(g + a))).small().color(th.muted));
                         ui.add_space(4.0);
                         let label = if paused { "Resume tracking" } else { "Pause tracking" };
-                        if ui.add_sized([ui.available_width(), 28.0], egui::Button::new(label)).clicked() {
+                        if ui.add_sized([ui.available_width(), 26.0], egui::Button::new(label)).clicked() {
                             self.state.paused.store(!paused, Ordering::Relaxed);
                         }
                     });
@@ -940,6 +1019,12 @@ impl App {
                 if ui.button("Export history to CSV…").clicked() {
                     self.export_csv();
                 }
+                if ui.button("Optimize database storage").on_hover_text("Compacts SQLite free space and WAL logs without losing any history").clicked() {
+                    match self.db.optimize_storage() {
+                        Ok(_) => self.toast("Database compacted and optimized"),
+                        Err(e) => self.toast(format!("Optimization failed: {e}")),
+                    }
+                }
                 if ui.button("Back up database…").clicked() {
                     self.backup();
                 }
@@ -1068,9 +1153,18 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.fx_ready();
+        self.process_jobs(ctx);
+        self.ensure_auto_covers(ctx);
         crate::overlay::tick(self, ctx);
+
         if self.last_refresh.elapsed() >= Duration::from_secs(2) {
             self.refresh();
+        }
+        // Automatically extract the .exe icon of the live running program so the overlay always shows its logo.
+        if let Some(l) = self.live.clone() {
+            if let Some(r) = self.rows.iter().find(|r| r.key == l.key).cloned() {
+                self.ensure_icon(ctx, &r);
+            }
         }
         self.handle_drops(ctx);
 
@@ -1091,11 +1185,23 @@ impl eframe::App for App {
             t.sync(paused, &tip);
         }
 
-        crate::fx::paint_background(ctx, &self.lib.fx, self.theme.bg);
+        let gaming_throttle = self
+            .live
+            .as_ref()
+            .and_then(|l| self.rows.iter().find(|r| r.key == l.key))
+            .map(|r| r.category == "game")
+            .unwrap_or(false);
+
+        crate::fx::paint_background(ctx, &self.lib.fx, &self.theme, gaming_throttle);
         self.sidebar(ctx);
         let th = self.theme.clone();
+        let has_backdrop = crate::fx::has_custom_backdrop(&self.lib.fx);
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(if self.lib.fx.bg.is_some() { Color32::TRANSPARENT } else { th.bg }).inner_margin(Margin::symmetric(24.0, 18.0)))
+            .frame(
+                egui::Frame::none()
+                    .fill(if has_backdrop { Color32::TRANSPARENT } else { th.bg })
+                    .inner_margin(Margin::symmetric(24.0, 18.0)),
+            )
             .show(ctx, |ui| {
                 self.header(ui);
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -1115,6 +1221,87 @@ impl eframe::App for App {
                     ui.add_space(20.0);
                 });
             });
+
+        // Ctrl+K Quick Switcher & Instant Launcher
+        let quick_open_id = egui::Id::new("quick_switcher_open");
+        let quick_q_id = egui::Id::new("quick_switcher_query");
+        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::K)) {
+            let open = ctx.data_mut(|d| *d.get_temp_mut_or_default::<bool>(quick_open_id));
+            ctx.data_mut(|d| {
+                d.insert_temp(quick_open_id, !open);
+                if !open {
+                    d.insert_temp(quick_q_id, String::new());
+                }
+            });
+        }
+        if ctx.data_mut(|d| *d.get_temp_mut_or_default::<bool>(quick_open_id)) {
+            let mut q = ctx.data_mut(|d| d.get_temp_mut_or_default::<String>(quick_q_id).clone());
+            let mut close = false;
+            egui::Window::new("Quick Switcher")
+                .title_bar(false)
+                .collapsible(false)
+                .resizable(false)
+                .order(egui::Order::Foreground)
+                .anchor(Align2::CENTER_TOP, [0.0, 90.0])
+                .fixed_size([450.0, 320.0])
+                .show(ctx, |ui| {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut q)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("Type a game or app name to jump or launch… (Esc to close)"),
+                    );
+                    resp.request_focus();
+                    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        close = true;
+                    }
+                    ui.separator();
+                    let ql = q.trim().to_lowercase();
+                    let matches: Vec<(i64, String, String, i64, String)> = self
+                        .rows
+                        .iter()
+                        .filter(|r| ql.is_empty() || r.name.to_lowercase().contains(&ql) || r.exe.to_lowercase().contains(&ql))
+                        .take(12)
+                        .map(|r| (r.id, r.name.clone(), r.category.clone(), r.seconds, r.path.clone()))
+                        .collect();
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        for (id, name, category, seconds, path) in matches {
+                            ui.horizontal(|ui| {
+                                let badge = if category == "game" { "🎮" } else { "💻" };
+                                if ui
+                                    .selectable_label(false, format!("{badge}  {}  ({})", name, fmt_dur(seconds)))
+                                    .clicked()
+                                {
+                                    if category == "game" {
+                                        self.tab = Tab::Games;
+                                        self.select_game(id);
+                                    } else {
+                                        self.tab = Tab::Apps;
+                                    }
+                                    close = true;
+                                }
+                                if !path.is_empty() {
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui.small_button("▶ Play").clicked() {
+                                            match crate::library::launch(&path) {
+                                                Ok(_) => self.toast("Starting…"),
+                                                Err(e) => self.toast(format!("Could not start it: {e}")),
+                                            }
+                                            close = true;
+                                        }
+                                    });
+                                }
+                            });
+                        }
+                    });
+                });
+            ctx.data_mut(|d| {
+                d.insert_temp(quick_q_id, q);
+                if close {
+                    d.insert_temp(quick_open_id, false);
+                }
+            });
+        }
+
         self.popups(ctx);
 
         // Low power, but fast enough that the "Running" timers tick every second.
@@ -1124,10 +1311,9 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // Ask the tracker to save its last few seconds, then give it a moment.
         self.state.quit.store(true, Ordering::Relaxed);
-        std::thread::sleep(Duration::from_millis(1500));
+        std::thread::sleep(Duration::from_millis(1200));
     }
 }
-
 // ---------------------------------------------------------------- helpers
 
 fn pct_of(part: i64, total: i64) -> String {
@@ -1138,21 +1324,35 @@ fn pct_of(part: i64, total: i64) -> String {
     }
 }
 
-fn nav_item(ui: &mut Ui, th: &Theme, label: &str, selected: bool) -> bool {
+fn nav_item(ui: &mut Ui, th: &Theme, idx: usize, label: &str, selected: bool, animate: bool) -> bool {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     let r = Rounding::same(th.rounding);
-    if selected {
-        ui.painter().rect_filled(rect, r, mix(th.side, th.accent, 0.28));
+    let sel_t = ui.ctx().animate_bool_with_time(
+        ui.id().with(("nav_sel", idx)),
+        selected,
+        if animate { 0.16 } else { 0.01 },
+    );
+    let hov_t = ui.ctx().animate_bool_with_time(
+        ui.id().with(("nav_hov", idx)),
+        resp.hovered() && !selected,
+        if animate { 0.12 } else { 0.01 },
+    );
+
+    if sel_t > 0.01 {
+        let fill = mix(th.side, th.accent, 0.28 * sel_t);
+        ui.painter().rect_filled(rect, r, fill);
+        let pill_h = (rect.height() - 16.0) * sel_t;
+        let cy = rect.center().y;
         ui.painter().rect_filled(
-            egui::Rect::from_min_size(rect.min + vec2(0.0, 8.0), vec2(4.0, rect.height() - 16.0)),
+            egui::Rect::from_min_size(pos2(rect.left(), cy - pill_h / 2.0), vec2(4.0, pill_h)),
             Rounding::same(2.0),
             th.accent,
         );
-    } else if resp.hovered() {
-        ui.painter().rect_filled(rect, r, mix(th.side, th.text, 0.07));
+    } else if hov_t > 0.01 {
+        ui.painter().rect_filled(rect, r, mix(th.side, th.text, 0.07 * hov_t));
     }
-    let color = if selected { th.text } else { th.muted };
+    let color = mix(th.muted, th.text, sel_t.max(hov_t * 0.65));
     ui.painter().text(rect.left_center() + vec2(16.0, 0.0), Align2::LEFT_CENTER, label, FontId::proportional(15.0), color);
     resp.clicked()
 }

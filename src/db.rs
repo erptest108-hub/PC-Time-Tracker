@@ -477,3 +477,11 @@ mod tests {
         assert_eq!(db.list_ignored().unwrap().len(), 1);
     }
 }
+
+impl Db {
+    pub fn optimize_storage(&self) -> Result<(), String> {
+        self.conn
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA optimize; VACUUM;")
+            .map_err(|e| e.to_string())
+    }
+}

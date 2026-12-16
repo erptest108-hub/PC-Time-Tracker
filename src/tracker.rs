@@ -1,14 +1,13 @@
 //! Background thread: once per second it asks Windows which window is in front,
-//! finds that program, and records time, game sessions and hourly activity.
-//! Idle time is not counted. Data is written every 30 seconds.
-//! The thread keeps running while the window is hidden in the system tray.
+//! checks keyboard/mouse + XInput gamepad activity, and records time, game sessions
+//! and hourly activity. Data is flushed every 30 seconds and on exit.
 
 use chrono::{Local, Timelike};
 use eframe::egui;
 use std::collections::{HashMap, HashSet};
 use std::mem::size_of;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -21,6 +20,7 @@ use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+use windows::Win32::UI::Input::XboxController::{XInputGetState, XINPUT_STATE, XUSER_MAX_COUNT};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, MessageBoxW, MB_ICONWARNING, MB_OK,
     MB_SETFOREGROUND, MB_TOPMOST,
@@ -31,6 +31,8 @@ use crate::detect::{clean_stem, exe_key, is_system_exe};
 
 /// A program with no foreground time for this long counts as closed (a new run is a new session).
 pub const SESSION_GRACE_SECS: i64 = 300;
+/// Ignore ultra-short launcher splash screens under 8 seconds before creating a DB session.
+const MIN_COMMIT_SECS: i64 = 3;
 
 /// The program being played/used right now, shown as "Running" in the UI.
 #[derive(Clone, Debug, PartialEq)]
@@ -43,12 +45,15 @@ pub struct LiveSession {
 pub struct TrackerState {
     pub paused: AtomicBool,
     pub quit: AtomicBool,
+    pub flushed: AtomicBool,
     pub idle_threshold_secs: AtomicU64,
     pub game_limit_secs: AtomicU64,  // 0 = no limit
     pub total_limit_secs: AtomicU64, // 0 = no limit
     pub limit_popup: AtomicBool,
     pub current: Mutex<String>,
     pub live: Mutex<Option<LiveSession>>,
+    last_pad_packet: AtomicU32,
+    last_pad_tick_ms: AtomicU64,
 }
 
 impl TrackerState {
@@ -56,12 +61,43 @@ impl TrackerState {
         Self {
             paused: AtomicBool::new(false),
             quit: AtomicBool::new(false),
+            flushed: AtomicBool::new(false),
             idle_threshold_secs: AtomicU64::new(idle_threshold_secs),
             game_limit_secs: AtomicU64::new(0),
             total_limit_secs: AtomicU64::new(0),
             limit_popup: AtomicBool::new(true),
             current: Mutex::new(String::from("-")),
             live: Mutex::new(None),
+            last_pad_packet: AtomicU32::new(0),
+            last_pad_tick_ms: AtomicU64::new(0),
+        }
+    }
+
+    /// Combines Win32 keyboard/mouse idle time with XInput controller packet changes.
+    pub fn effective_idle_secs(&self) -> u64 {
+        let kb_mouse = kb_mouse_idle_seconds();
+        let now_ms = unsafe { GetTickCount64() };
+        let mut packet_sum = 0u32;
+        let mut any_connected = false;
+        for idx in 0..XUSER_MAX_COUNT {
+            let mut st = XINPUT_STATE::default();
+            if unsafe { XInputGetState(idx, &mut st) } == 0 {
+                any_connected = true;
+                packet_sum = packet_sum.wrapping_add(st.dwPacketNumber);
+            }
+        }
+        if any_connected {
+            let prev = self.last_pad_packet.swap(packet_sum, Ordering::Relaxed);
+            if packet_sum != prev {
+                self.last_pad_tick_ms.store(now_ms, Ordering::Relaxed);
+            }
+        }
+        let last_pad = self.last_pad_tick_ms.load(Ordering::Relaxed);
+        if last_pad > 0 {
+            let pad_idle = now_ms.saturating_sub(last_pad) / 1000;
+            kb_mouse.min(pad_idle)
+        } else {
+            kb_mouse
         }
     }
 }
@@ -79,6 +115,7 @@ struct Sess {
     day: String,
     start: i64,
     last: i64,
+    active_secs: i64,
     row: Option<i64>,
 }
 
@@ -110,8 +147,9 @@ pub fn spawn(db_path: PathBuf, state: Arc<TrackerState>, ctx: egui::Context) {
             thread::sleep(Duration::from_secs(1));
 
             if state.quit.load(Ordering::Relaxed) {
-                flush(&db, &mut usage, &mut hours, &mut sessions);
-                std::process::exit(0);
+                flush(&db, &mut usage, &mut hours, &mut sessions, true);
+                state.flushed.store(true, Ordering::Relaxed);
+                return;
             }
 
             let now = Local::now();
@@ -121,7 +159,7 @@ pub fn spawn(db_path: PathBuf, state: Arc<TrackerState>, ctx: egui::Context) {
 
             let label = if state.paused.load(Ordering::Relaxed) {
                 "Paused".to_string()
-            } else if idle_seconds() >= state.idle_threshold_secs.load(Ordering::Relaxed) {
+            } else if state.effective_idle_secs() >= state.idle_threshold_secs.load(Ordering::Relaxed) {
                 "Idle".to_string()
             } else if let Some(snap) = foreground() {
                 let exe = exe_key(&snap.path);
@@ -148,10 +186,14 @@ pub fn spawn(db_path: PathBuf, state: Arc<TrackerState>, ctx: egui::Context) {
                         day: day.clone(),
                         start: ts,
                         last: ts,
+                        active_secs: 0,
                         row: None,
                     });
                     s.last = ts;
-                    live = Some(LiveSession { key, start: s.start });
+                    s.active_secs += 1;
+                    if s.active_secs >= MIN_COMMIT_SECS {
+                        live = Some(LiveSession { key, start: s.start });
+                    }
                     name
                 }
             } else {
@@ -167,7 +209,7 @@ pub fn spawn(db_path: PathBuf, state: Arc<TrackerState>, ctx: egui::Context) {
 
             ticks += 1;
             if ticks >= 30 {
-                flush(&db, &mut usage, &mut hours, &mut sessions);
+                flush(&db, &mut usage, &mut hours, &mut sessions, false);
                 ignored = db.ignored_keys().into_iter().collect();
                 check_limits(&db, &state, &day, &mut alerted, false);
                 ticks = 0;
@@ -182,6 +224,7 @@ fn flush(
     usage: &mut HashMap<(String, String), Usage>,
     hours: &mut HashMap<(String, u32), i64>,
     sessions: &mut HashMap<String, Sess>,
+    force: bool,
 ) {
     if usage.is_empty() && hours.is_empty() && sessions.is_empty() {
         return;
@@ -200,6 +243,9 @@ fn flush(
         let _ = db.add_hourly(&day, hour, secs);
     }
     for s in sessions.values_mut() {
+        if !force && s.active_secs < MIN_COMMIT_SECS {
+            continue;
+        }
         let Ok(id) = db.ensure_app(&s.exe, &s.path) else {
             continue;
         };
@@ -211,7 +257,6 @@ fn flush(
         }
     }
     db.commit();
-    // Sessions that have been quiet for a while are finished; their rows already hold the end time.
     sessions.retain(|_, s| now - s.last <= SESSION_GRACE_SECS);
 }
 
@@ -238,14 +283,13 @@ fn check_limits(db: &Db, st: &TrackerState, day: &str, alerted: &mut (String, St
 
 pub(crate) fn popup(title: &str, body: &str) {
     let (t, b) = (HSTRING::from(title), HSTRING::from(body));
-    // Own thread: the message box blocks until dismissed and must not stall tracking.
     thread::spawn(move || unsafe {
         MessageBoxW(None, &b, &t, MB_OK | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST);
     });
 }
 
 /// Seconds since the last keyboard/mouse input.
-pub fn idle_seconds() -> u64 {
+pub fn kb_mouse_idle_seconds() -> u64 {
     unsafe {
         let mut info: LASTINPUTINFO = std::mem::zeroed();
         info.cbSize = size_of::<LASTINPUTINFO>() as u32;
