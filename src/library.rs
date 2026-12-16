@@ -181,7 +181,7 @@ pub(crate) fn pill(ui: &mut Ui, th: &Theme, text: &str, color: Color32) {
     egui::Frame::none()
         .fill(th.cell())
         .rounding(Rounding::same(99.0))
-        .stroke(Stroke::new(1.0, th.border()))
+        .stroke(Stroke::new(1.0_f32, th.border()))
         .inner_margin(Margin::symmetric(12.0, 5.0))
         .show(ui, |ui| {
             ui.label(RichText::new(text).size(13.0).color(color));
@@ -330,7 +330,7 @@ fn app_row(ui: &mut Ui, th: &Theme, r: &AppRow, max: i64, actions: &mut Vec<Acti
             ui.add_sized([84.0, 22.0], egui::Label::new(RichText::new(fmt_dur(r.seconds)).color(th.text)));
             ui.add_sized([110.0, 22.0], egui::Label::new(RichText::new(ago(r.last_ts)).small().color(th.muted)));
             let mut cat = r.category.clone();
-            egui::ComboBox::from_id_source(("acat", r.id))
+            egui::ComboBox::from_id_salt(("acat", r.id))
                 .width(84.0)
                 .selected_text(if cat == "game" { "Game" } else { "App" })
                 .show_ui(ui, |ui| {
@@ -486,7 +486,7 @@ impl App {
                     self.lib.view = LibView::List;
                 }
                 ui.add_space(12.0);
-                egui::ComboBox::from_id_source("gsort")
+                egui::ComboBox::from_id_salt("gsort")
                     .selected_text(sort_label(self.lib.sort))
                     .show_ui(ui, |ui| {
                         for s in [SortBy::LastPlayed, SortBy::MostPlayed, SortBy::Name, SortBy::Sessions] {

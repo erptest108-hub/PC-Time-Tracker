@@ -404,6 +404,7 @@ mod tests {
     fn usage_accumulates_and_history_is_kept() {
         let db = Db::open(Path::new(":memory:")).unwrap();
         let id = db.ensure_app("hades.exe", "").unwrap();
+        db.set_category(id, "game").unwrap();
         db.add_usage("2020-01-01", id, 60).unwrap();
         db.add_usage("2020-01-01", id, 40).unwrap();
         db.add_usage("2026-12-16", id, 10).unwrap();

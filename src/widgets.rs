@@ -31,7 +31,7 @@ pub fn card_with<R>(ui: &mut Ui, th: &Theme, margin: f32, add: impl FnOnce(&mut 
     egui::Frame::none()
         .fill(th.card)
         .rounding(Rounding::same(th.rounding + 2.0))
-        .stroke(Stroke::new(1.0, th.border()))
+        .stroke(Stroke::new(1.0_f32, th.border()))
         .inner_margin(Margin::same(margin))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -77,7 +77,7 @@ pub fn chip(ui: &mut Ui, th: &Theme, label: &str, selected: bool) -> bool {
     ui.add(
         egui::Button::new(RichText::new(label).color(txt).size(13.0))
             .fill(fill)
-            .stroke(Stroke::new(1.0, if selected { th.accent } else { th.border() }))
+            .stroke(Stroke::new(1.0_f32, if selected { th.accent } else { th.border() }))
             .rounding(Rounding::same(99.0)),
     )
     .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -107,7 +107,7 @@ pub fn day_chart(ui: &mut Ui, th: &Theme, data: &[(NaiveDate, i64, i64)], height
 
     for i in 0..=2 {
         let y = base - avail * i as f32 / 2.0;
-        painter.line_segment([pos2(rect.left() + left, y), pos2(rect.right(), y)], Stroke::new(1.0, th.border()));
+        painter.line_segment([pos2(rect.left() + left, y), pos2(rect.right(), y)], Stroke::new(1.0_f32, th.border()));
         painter.text(
             pos2(rect.left() + left - 6.0, y),
             Align2::RIGHT_CENTER,

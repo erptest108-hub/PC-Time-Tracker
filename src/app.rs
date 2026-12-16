@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::db::{AppRow, Db, RecentSession, ALL_FROM, ALL_TO};
-use crate::library::{fmt_ts, now_ts, LibState};
+use crate::library::{fmt_ts, LibState};
 use crate::system::{self, Tray};
 use crate::theme::{contrast, mix, Theme};
 use crate::tracker::{LiveSession, TrackerState};
@@ -595,9 +595,9 @@ impl App {
                             let p = ui.painter();
                             p.rect_filled(rect, Rounding::same(th.rounding * 0.7), fill);
                             if d == self.selected {
-                                p.rect_stroke(rect, Rounding::same(th.rounding * 0.7), Stroke::new(2.0, th.text));
+                                p.rect_stroke(rect, Rounding::same(th.rounding * 0.7), Stroke::new(2.0_f32, th.text));
                             } else if d == today {
-                                p.rect_stroke(rect, Rounding::same(th.rounding * 0.7), Stroke::new(1.5, th.accent));
+                                p.rect_stroke(rect, Rounding::same(th.rounding * 0.7), Stroke::new(1.5_f32, th.accent));
                             }
                             let ink = if tot > 0 { contrast(fill) } else { th.text };
                             p.text(rect.left_top() + vec2(7.0, 5.0), Align2::LEFT_TOP, d.day().to_string(), FontId::proportional(13.0), ink);
@@ -675,7 +675,7 @@ impl App {
                 };
                 ui.painter().rect_filled(cell, Rounding::same(2.0), fill);
                 if d == self.selected {
-                    ui.painter().rect_stroke(cell, Rounding::same(2.0), Stroke::new(1.5, th.text));
+                    ui.painter().rect_stroke(cell, Rounding::same(2.0), Stroke::new(1.5_f32, th.text));
                 }
                 if row == 0.0 && d.day() <= 7 {
                     ui.painter().text(pos2(cell.left(), rect.top()), Align2::LEFT_TOP, d.format("%b").to_string(), FontId::proportional(10.0), th.muted);
@@ -798,7 +798,7 @@ impl App {
                     ui.painter().rect_stroke(
                         rect,
                         pr,
-                        Stroke::new(if selected { 2.5 } else { 1.0 }, if selected { th.accent } else { th.border() }),
+                        Stroke::new(if selected { 2.5_f32 } else { 1.0_f32 }, if selected { th.accent } else { th.border() }),
                     );
                     if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                         chosen = Some(p);
@@ -928,7 +928,6 @@ impl App {
 
         card(ui, &th, |ui| {
             section_title(ui, &th, "Your data");
-            ui.label(RichText::new(format!("Stored locally in {}", self.data_dir.display())).small().color(th.muted));
             ui.label(RichText::new("Nothing ever leaves your PC. History is kept forever unless you erase it.").small().color(th.muted));
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {

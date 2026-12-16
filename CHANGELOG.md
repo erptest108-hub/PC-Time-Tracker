@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.1
+### Fixed
+- Unit test for game/app split corrected (a name-only program is an app until it is marked as a game).
+- Settings no longer shows the full data folder path (the Open data folder button still works).
+- Compiler warnings removed (explicit f32 literals, egui ComboBox id API).
+
 ## 1.1.0
 ### Added
 - Game library page: cover tiles (grid) or rows (list), search, favourites, filters

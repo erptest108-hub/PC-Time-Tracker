@@ -140,32 +140,32 @@ impl Theme {
         v.window_fill = self.card;
         v.extreme_bg_color = self.side;
         v.faint_bg_color = self.cell();
-        v.window_stroke = Stroke::new(1.0, border);
+        v.window_stroke = Stroke::new(1.0_f32, border);
         v.window_rounding = Rounding::same(self.rounding + 4.0);
         v.menu_rounding = r;
         v.hyperlink_color = self.accent;
         v.selection.bg_fill = mix(self.card, self.accent, 0.45);
-        v.selection.stroke = Stroke::new(1.0, self.accent);
+        v.selection.stroke = Stroke::new(1.0_f32, self.accent);
 
         let w = &mut v.widgets;
         w.noninteractive.bg_fill = self.card;
         w.noninteractive.weak_bg_fill = self.card;
-        w.noninteractive.bg_stroke = Stroke::new(1.0, border);
+        w.noninteractive.bg_stroke = Stroke::new(1.0_f32, border);
         w.noninteractive.rounding = r;
 
         w.inactive.bg_fill = self.cell();
         w.inactive.weak_bg_fill = self.cell();
-        w.inactive.bg_stroke = Stroke::new(1.0, border);
+        w.inactive.bg_stroke = Stroke::new(1.0_f32, border);
         w.inactive.rounding = r;
 
         w.hovered.bg_fill = mix(self.card, self.accent, 0.28);
         w.hovered.weak_bg_fill = mix(self.card, self.accent, 0.28);
-        w.hovered.bg_stroke = Stroke::new(1.0, self.accent);
+        w.hovered.bg_stroke = Stroke::new(1.0_f32, self.accent);
         w.hovered.rounding = r;
 
         w.active.bg_fill = mix(self.card, self.accent, 0.5);
         w.active.weak_bg_fill = mix(self.card, self.accent, 0.5);
-        w.active.bg_stroke = Stroke::new(1.0, self.accent);
+        w.active.bg_stroke = Stroke::new(1.0_f32, self.accent);
         w.active.rounding = r;
 
         w.open.bg_fill = self.cell();
