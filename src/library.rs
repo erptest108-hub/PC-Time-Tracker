@@ -63,6 +63,7 @@ pub(crate) struct LibState {
     pub selected: Option<i64>,
     pub rename_buf: String,
     pub cover_term: String,
+    pub note_buf: String,
     pub confirm_delete: Option<i64>,
     pub menu: MenuState,
     pub busy: HashSet<String>,
@@ -85,6 +86,7 @@ impl Default for LibState {
             selected: None,
             rename_buf: String::new(),
             cover_term: String::new(),
+            note_buf: String::new(),
             confirm_delete: None,
             menu: None,
             busy: HashSet::new(),
@@ -94,6 +96,21 @@ impl Default for LibState {
             fx_loaded: false,
         }
     }
+}
+
+/// Status tags a game can carry: value stored in the database, label shown to you.
+pub(crate) const STATUSES: &[(&str, &str)] = &[
+    ("", "No status"),
+    ("playing", "Playing"),
+    ("backlog", "Backlog"),
+    ("on_hold", "On hold"),
+    ("completed", "Completed"),
+    ("endless", "Endless"),
+    ("dropped", "Dropped"),
+];
+
+fn status_label(s: &str) -> &'static str {
+    STATUSES.iter().find(|(v, _)| *v == s).map(|(_, l)| *l).unwrap_or("No status")
 }
 
 pub(crate) enum Action {
@@ -110,6 +127,8 @@ pub(crate) enum Action {
     FindCover(i64, String),
     RemoveCover(i64),
     RefreshNames(Vec<(i64, String, String)>),
+    SaveNote(i64, String),
+    SetStatus(i64, String),
 }
 
 // ------------------------------------------------------------ helpers
@@ -329,14 +348,17 @@ fn game_card(
     let footer = Rect::from_min_max(rect.left_top() + vec2(0.0, ch), rect.right_bottom());
     let round = Rounding::same(th.rounding + 2.0);
     let painter = ui.painter().clone();
-    let hovered = ui.rect_contains_pointer(rect);
+    let hovered_now = ui.rect_contains_pointer(rect);
+    let hover_t = ui.ctx().animate_bool_with_time(ui.id().with(("hover", r.id)), hovered_now, 0.14);
+    let hovered = hovered_now;
     let pulse_v = pulse(ui, fx.animate);
     let now = now_ts();
 
     // Accent glow behind hovered or selected cards.
-    if (hovered || selected) && fx.glow > 0.01 {
+    let glow_t = if selected { 1.0 } else { hover_t };
+    if glow_t > 0.02 && fx.glow > 0.01 {
         for i in 1..=4 {
-            let a = ((90.0 / i as f32) * fx.glow) as u8;
+            let a = ((90.0 / i as f32) * fx.glow * glow_t) as u8;
             let c = th.accent;
             let grow = i as f32 * 2.5 * (0.5 + fx.glow);
             painter.rect_stroke(rect.expand(grow), round, Stroke::new(2.0_f32, Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)));
@@ -362,6 +384,15 @@ fn game_card(
         FontId::proportional(16.0),
         Color32::WHITE,
     );
+    if !r.status.is_empty() {
+        painter.text(
+            poster.right_bottom() + vec2(-12.0, -66.0),
+            Align2::RIGHT_CENTER,
+            status_label(&r.status),
+            FontId::proportional(11.0),
+            th.accent,
+        );
+    }
     if fx.show_stats {
         painter.text(
             poster.left_bottom() + vec2(12.0, -44.0),
@@ -552,6 +583,7 @@ fn hero(
     cover: Option<PathBuf>,
     rename_buf: &mut String,
     cover_term: &mut String,
+    note_buf: &mut String,
     actions: &mut Vec<Action>,
 ) {
     egui::Frame::none()
@@ -616,6 +648,27 @@ fn hero(
                         }
                         if ui.add(egui::Button::new(RichText::new("Delete history").color(WARN))).clicked() {
                             actions.push(Action::AskDelete(r.id));
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("Left off").small().strong().color(th.accent));
+                    ui.add(egui::TextEdit::singleline(&mut *note_buf).desired_width(420.0).hint_text("One line: where you stopped, or the next step"));
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Status").small().color(th.muted));
+                        let mut st = r.status.clone();
+                        egui::ComboBox::from_id_salt(("status", r.id))
+                            .width(160.0)
+                            .selected_text(status_label(&st))
+                            .show_ui(ui, |ui| {
+                                for (v, l) in STATUSES.iter() {
+                                    ui.selectable_value(&mut st, v.to_string(), *l);
+                                }
+                            });
+                        if st != r.status {
+                            actions.push(Action::SetStatus(r.id, st));
+                        }
+                        if ui.button("Save note").clicked() {
+                            actions.push(Action::SaveNote(r.id, note_buf.clone()));
                         }
                     });
                     ui.add_space(6.0);
@@ -870,6 +923,7 @@ impl App {
                         let name = self.rows.iter().find(|r| r.id == id).map(|r| r.name.clone()).unwrap_or_default();
                         self.lib.rename_buf = name.clone();
                         self.lib.cover_term = name;
+                        self.lib.note_buf = self.rows.iter().find(|r| r.id == id).map(|r| r.note.clone()).unwrap_or_default();
                     }
                 }
                 Action::SetCategory(id, c) => {
@@ -921,6 +975,13 @@ impl App {
                         media::find_cover(&term, &out, &key)
                     });
                     self.toast("Searching for a cover…");
+                }
+                Action::SaveNote(id, note) => {
+                    let _ = self.db.set_note(id, note.trim());
+                    self.toast("Note saved");
+                }
+                Action::SetStatus(id, status) => {
+                    let _ = self.db.set_status(id, &status);
                 }
                 Action::RefreshNames(list) => {
                     spawn_job(&mut self.lib, ctx, "names", 0, move || {
@@ -991,6 +1052,7 @@ impl App {
                 covers.get(&r.id).cloned(),
                 &mut self.lib.rename_buf,
                 &mut self.lib.cover_term,
+                &mut self.lib.note_buf,
                 &mut actions,
             );
             ui.add_space(12.0);

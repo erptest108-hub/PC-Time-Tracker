@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.5.0
+### Added
+- Overlay pill: a small always-on-top pill with a daily-goal ring, the running game and its live timer.
+  Double-click it to open the full panel. Drag it anywhere, and close it with ×.
+- The shortcut opens either the full panel or the pill (choose in the Overlay tab).
+- "Left off" note per game, shown in the full overlay while the game runs.
+- Status tag per game (Playing, Backlog, On hold, Completed, Endless, Dropped), shown on the poster.
+- Reminders: 20-20-20 eye breaks (quiet), a bedtime nudge once a day, and a daily goal.
+- Smooth hover animation on posters.
+### Fixed
+- The pill reads "Nothing running" correctly when no game is live, instead of a blank line.
+- Removed a leftover placeholder line from the overlay settings.
+
 ## 1.4.0
 ### Added
 - Overlay: a small always-on-top window, shown or hidden with a global shortcut (Ctrl+Shift+O by default).

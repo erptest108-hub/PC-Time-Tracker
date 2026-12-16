@@ -48,6 +48,8 @@ pub struct AppRow {
     pub sessions: i64,    // within the queried range
     pub longest: i64,     // longest single session in the range (seconds)
     pub last_ts: i64,     // last time it ran, all time (unix seconds, 0 = never)
+    pub note: String,     // "where I left off" objective (one line)
+    pub status: String,   // "", playing, backlog, on_hold, completed, endless, dropped
 }
 
 #[derive(Clone, Debug)]
@@ -96,6 +98,19 @@ fn migrate(conn: &Connection) -> Result<()> {
     ))
 }
 
+/// Adds a column to an existing table if it is missing (safe to run on every start).
+fn ensure_column(conn: &Connection, table: &str, col: &str, decl: &str) -> Result<()> {
+    let exists = {
+        let mut s = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let names: Vec<String> = s.query_map([], |r| r.get::<_, String>(1))?.flatten().collect();
+        names.iter().any(|n| n == col)
+    };
+    if !exists {
+        conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {col} {decl}"), [])?;
+    }
+    Ok(())
+}
+
 /// Recompute friendly names for programs the user has not renamed (one time, after upgrade).
 fn refresh_names(conn: &Connection) -> Result<()> {
     let done: Option<String> = conn
@@ -130,6 +145,8 @@ impl Db {
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
         conn.execute_batch(SCHEMA)?;
         migrate(&conn)?;
+        ensure_column(&conn, "apps", "note", "TEXT NOT NULL DEFAULT ''")?;
+        ensure_column(&conn, "apps", "status", "TEXT NOT NULL DEFAULT ''")?;
         refresh_names(&conn)?;
         Ok(Self { conn })
     }
@@ -229,6 +246,16 @@ impl Db {
         Ok(())
     }
 
+    pub fn set_note(&self, id: i64, note: &str) -> Result<()> {
+        self.conn.execute("UPDATE apps SET note = ?2 WHERE id = ?1", params![id, note])?;
+        Ok(())
+    }
+
+    pub fn set_status(&self, id: i64, status: &str) -> Result<()> {
+        self.conn.execute("UPDATE apps SET status = ?2 WHERE id = ?1", params![id, status])?;
+        Ok(())
+    }
+
     pub fn set_favorite(&self, id: i64, on: bool) -> Result<()> {
         self.conn.execute("UPDATE apps SET favorite = ?2 WHERE id = ?1", params![id, on as i64])?;
         Ok(())
@@ -274,7 +301,7 @@ impl Db {
                      WHERE s.app_id = a.id AND s.day BETWEEN ?1 AND ?2) AS nsess,
                     COALESCE((SELECT MAX(s.end_ts - s.start_ts) FROM sessions s
                               WHERE s.app_id = a.id AND s.day BETWEEN ?1 AND ?2), 0) AS longest,
-                    COALESCE((SELECT MAX(s.end_ts) FROM sessions s WHERE s.app_id = a.id), 0) AS last_ts
+                    COALESCE((SELECT MAX(s.end_ts) FROM sessions s WHERE s.app_id = a.id), 0) AS last_ts, a.note AS note, a.status AS status
              FROM apps a
              WHERE a.ignored = ?3
              ORDER BY secs DESC, a.name COLLATE NOCASE",
@@ -293,6 +320,8 @@ impl Db {
                 sessions: r.get(9)?,
                 longest: r.get(10)?,
                 last_ts: r.get(11)?,
+                note: r.get(12)?,
+                status: r.get(13)?,
             })
         })?;
         rows.collect()
