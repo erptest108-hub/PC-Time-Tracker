@@ -1,60 +1,66 @@
-# PC Time Tracker 1.0
+# PC Time Tracker 1.1
 
-A fast, private, themeable screen-time tracker for Windows. Rust + egui + SQLite. Everything stays on your PC.
+A fast, private Windows app that tracks how long you use each program and game. Rust + egui + SQLite.
+Everything stays on your PC: no account, no network, no telemetry.
 
-## Features
-- **Runs quietly in the system tray.** Closing the window keeps tracking. Tray menu: Open, Pause/Resume, Quit.
-- **Start with Windows** (hidden in the tray if you like) - one checkbox in Settings.
-- **Full history forever.** The **History** page has a month calendar (colour = how much you used the PC), click any day for its breakdown, plus a one-year heatmap and a "jump to first day" button.
-- **Overview** with ranges Today / 7 / 30 / 90 days / 1 year / All time, trend vs the previous period, games-vs-apps donut, daily chart.
-- **Insights**: streaks, record day, average by weekday, busiest hours of the day.
-- **Games & Apps**: auto-detects Steam, Epic, GOG, EA, Xbox, Riot, Rockstar. **Browse for an .exe** with the normal Windows file picker (multi-select), or **drag & drop** it onto the window. Search, sort, rename, stop tracking, delete.
-- **12 themes + full customization**: Midnight, Fiery, Bubblegum (girly), Badass, Ocean, Forest, Sunset, Cyberpunk, Lavender, Daylight, Mono, Gold. Every colour is editable, plus corner roundness, text size, compact mode, and a "Surprise me" generator.
-- **Daily limits** for games and total screen time with a pop-up warning.
-- **Export to CSV**, **backup the database**, ignore list, idle detection.
+## What it does
+- **Games library**: cover tiles or a list, favourites, search, filters (All / Favourites / Running /
+  Not played), sort by last played, most played, name, or sessions. Each game shows total time,
+  sessions, longest session, and last played.
+- **Play** starts a game from its folder. While a game is in the foreground, a **Running** timer counts up.
+- **Friendly names**: "Client-Win64-Shipping.exe" shows as **Wuthering Waves**. Unknown Unreal games are
+  named from their install folder. Rename anything from the ⋮ menu.
+- **Apps**: everything else you use, without Windows shell noise. Fullscreen programs are flagged as
+  possible games.
+- **Overview**: totals, trend vs previous period, daily chart, games-vs-apps donut, recent sessions.
+- **History**: a month calendar coloured by usage, click any day; one-year heatmap; history kept forever.
+- **Insights**: streaks, record day, weekday averages, busiest hours.
+- **System tray**: closing the window keeps tracking. Start with Windows (hidden in the tray if you like).
+- **12 themes + full customisation** (colours, roundness, text size, compact mode, "Surprise me").
+- **Daily limits** with a pop-up, CSV export, database backup, ignore list.
 
 ## Build it (Windows)
-1. Install Rust from https://rustup.rs and the **Build Tools for Visual Studio** (tick *Desktop development with C++*).
+1. Install Rust (https://rustup.rs) and the **Build Tools for Visual Studio** (tick *Desktop development with C++*).
 2. In the project folder:
    ```
-   cargo run --release      # try it
+   cargo test --release     # unit tests
+   cargo run --release      # run it
    cargo build --release    # final exe: target\release\pc-time-tracker.exe
    ```
-   The `.exe` is one file (about 6 to 12 MB). Copy it anywhere.
-3. **No toolchain?** Push this repo to GitHub: the included workflow (`.github/workflows/build.yml`) builds the `.exe` for you. Download it from the Actions run, or tag a release (`git tag v1.0.1 && git push --tags`) and it is attached to the Release page automatically.
+3. No toolchain? Push the repo to GitHub: the included workflow builds the .exe and attaches it to tagged releases.
 
 Data lives in `%APPDATA%\PCTimeTracker\usage.db`. Uninstall = delete the exe and that folder.
 
-## "Why is my project folder 500 MB?"
-That is normal for Rust. The `target\` folder holds compiler caches (debug + release builds of every dependency). The finished `.exe` is only a few MB. Reclaim the space any time with `cargo clean`. Never commit `target\` (it is in `.gitignore`).
+## Upgrading from 1.0
+Your database is upgraded automatically the first time 1.1 starts (the apps table is rebuilt; no history
+is lost). Back up first if you want a safety copy: Settings > Back up database.
+
+## Known limits
+- Games started by their exe directly (Steam, Epic) may skip the launcher's DRM checks; use the
+  launcher for those if it complains.
+- UWP apps (Settings, Calculator, Store) appear under ApplicationFrameHost and are not split out.
+- Only `.exe` files can be added, not `.lnk` shortcuts.
+- Cover art is generated locally (no internet lookups). Custom cover images are a planned feature.
+- The first time a brand-new program is seen, its name is looked up with PowerShell (about 1 s).
 
 ## Git workflow
 ```
 git log --oneline          # history of how the app was built
+git tag                    # v1.0.0, v1.1.0
 git checkout -b feature/x  # work on a branch
 git commit -m "feat: ..."  # Conventional Commits
-git tag v1.0.1             # release
 ```
-Versions follow SemVer; see `CHANGELOG.md`. To extend the app with an AI assistant, use `docs/MASTER_PROMPT.md`.
+To extend the app with an AI assistant, use `docs/MASTER_PROMPT.md` (v2).
 
 ## Project layout
 ```
 src/main.rs      startup, single instance, tray wiring
-src/app.rs       state, sidebar, every page
+src/app.rs       shell: sidebar, Overview, History, Insights, Appearance, Settings
+src/library.rs   Games library and Apps page
 src/widgets.rs   cards, charts, donut, bars
-src/theme.rs     12 presets + theme engine
-src/tracker.rs   background thread (active window, idle, limits)
-src/db.rs        SQLite (history, hourly stats, settings)
+src/theme.rs     presets and theme engine
+src/tracker.rs   background thread: foreground app, sessions, limits
+src/db.rs        SQLite: apps, usage, hourly, sessions, settings, migrations
+src/detect.rs    naming and game detection
 src/system.rs    tray, autostart, window show/hide, icon
-src/detect.rs    game detection
 ```
-
-## Notes & limits
-- Tray tooltip and the in-app numbers refresh while the window is open or when the tracker wakes the UI (about every 30 s).
-- Only `.exe` files can be added (not `.lnk` shortcuts). Use the game's real exe.
-- A few protected system processes can't be read by Windows and show as "-".
-
-## Troubleshooting
-- **linker `link.exe` not found**: install the C++ build tools, reopen the terminal.
-- **Compile error**: copy the full message into your AI chat with `docs/MASTER_PROMPT.md`; it is usually a one-line fix.
-- **Window "disappeared"**: it is in the tray (bottom-right, maybe under the ^ arrow). Click the icon, or launch the exe again.
