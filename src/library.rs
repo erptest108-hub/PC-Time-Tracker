@@ -669,6 +669,15 @@ fn game_row(ui: &mut Ui, th: &Theme, r: &AppRow, live_start: Option<i64>, cover:
 fn app_row(ui: &mut Ui, th: &Theme, r: &AppRow, max: i64, icon: Option<PathBuf>, actions: &mut Vec<Action>) {
     card_with(ui, th, 10.0, |ui| {
         ui.horizontal(|ui| {
+            // Column widths follow the window, so the row never runs past the right edge.
+            // Fixed parts: icon 30, time 84, combo 84, Rename ~64, menu ~36, gaps ~70 = about 370 px,
+            // so the bar gets whatever is left (never less than 40 px).
+            let avail = ui.available_width();
+            let name_w = (avail * 0.24).clamp(130.0, 240.0);
+            let show_last = avail > 760.0;
+            let last_w = if show_last { 110.0 } else { 0.0 };
+            let bar_w = (avail - 400.0 - name_w - last_w).max(40.0);
+
             let (rect, _) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
             match icon {
                 Some(p) => {
@@ -680,17 +689,18 @@ fn app_row(ui: &mut Ui, th: &Theme, r: &AppRow, max: i64, icon: Option<PathBuf>,
             }
             let name = ui
                 .add_sized(
-                    [230.0, 22.0],
+                    [name_w, 22.0],
                     egui::Label::new(RichText::new(&r.name).strong().color(th.text)).truncate().sense(Sense::click()),
                 )
                 .on_hover_text(if r.path.is_empty() { r.exe.clone() } else { r.path.clone() });
             if name.double_clicked() {
                 actions.push(Action::Rename(r.id, r.name.clone()));
             }
-            let w = (ui.available_width() - 400.0).max(60.0);
-            bar(ui, th, r.seconds as f32 / max.max(1) as f32, th.app, w, 12.0);
+            bar(ui, th, r.seconds as f32 / max.max(1) as f32, th.app, bar_w, 12.0);
             ui.add_sized([84.0, 22.0], egui::Label::new(RichText::new(fmt_dur(r.seconds)).color(th.text)));
-            ui.add_sized([110.0, 22.0], egui::Label::new(RichText::new(ago(r.last_ts)).small().color(th.muted)));
+            if show_last {
+                ui.add_sized([last_w, 22.0], egui::Label::new(RichText::new(ago(r.last_ts)).small().color(th.muted)));
+            }
             let mut cat = r.category.clone();
             egui::ComboBox::from_id_salt(("acat", r.id))
                 .width(84.0)

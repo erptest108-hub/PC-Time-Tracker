@@ -305,7 +305,7 @@ impl App {
         egui::SidePanel::left("nav")
             .exact_width(224.0)
             .resizable(false)
-            .frame(egui::Frame::none().fill(th.side).inner_margin(Margin::same(14.0)))
+            .frame(egui::Frame::none().fill(if self.lib.fx.bg.is_some() { Color32::from_rgba_unmultiplied(th.side.r(), th.side.g(), th.side.b(), 210) } else { th.side }).inner_margin(Margin::same(14.0)))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("◔").size(30.0).color(th.accent));
@@ -1087,8 +1087,8 @@ impl eframe::App for App {
             t.sync(paused, &tip);
         }
 
+        crate::fx::paint_background(ctx, &self.lib.fx, self.theme.bg);
         self.sidebar(ctx);
-        crate::fx::paint_background(ctx, &self.lib.fx);
         let th = self.theme.clone();
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(if self.lib.fx.bg.is_some() { Color32::TRANSPARENT } else { th.bg }).inner_margin(Margin::symmetric(24.0, 18.0)))

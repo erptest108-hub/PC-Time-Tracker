@@ -1,7 +1,7 @@
 //! Appearance FX: how the shelf looks and moves, the background picture, and cover sources.
 //! Values are stored in the settings table. The UI edits LibState.fx and saves on change.
 
-use eframe::egui::{self, Color32, Id, Order, RichText, Rounding, Ui};
+use eframe::egui::{self, Color32, RichText, Rounding, Ui};
 
 use crate::app::App;
 use crate::db::Db;
@@ -106,22 +106,45 @@ impl Fx {
     }
 }
 
-/// Draws the background picture behind everything, dimmed so text stays readable.
-pub(crate) fn paint_background(ctx: &egui::Context, fx: &Fx) {
+/// Draws the background picture into the same layer as the panels, before them, so the sidebar
+/// and pages sit on top of it. The picture is loaded as a texture and cropped to fill the window
+/// without stretching.
+pub(crate) fn paint_background(ctx: &egui::Context, fx: &Fx, base: Color32) {
     let Some(path) = fx.bg.as_ref() else { return };
     let p = std::path::Path::new(path);
     if !p.exists() {
         return;
     }
     let screen = ctx.screen_rect();
-    egui::Area::new(Id::new("bg_art"))
-        .order(Order::Background)
-        .fixed_pos(screen.min)
-        .interactable(false)
-        .show(ctx, |ui| {
-            egui::Image::from_uri(media::uri(p)).fit_to_exact_size(screen.size()).paint_at(ui, screen);
-            ui.painter().rect_filled(screen, Rounding::ZERO, Color32::from_black_alpha((fx.dim * 255.0) as u8));
-        });
+    let painter = ctx.layer_painter(egui::LayerId::background());
+    painter.rect_filled(screen, Rounding::ZERO, base);
+
+    let loaded = ctx.try_load_texture(
+        &media::uri(p),
+        egui::TextureOptions::LINEAR,
+        egui::load::SizeHint::default(),
+    );
+    match loaded {
+        Ok(egui::load::TexturePoll::Ready { texture }) => {
+            let img_w = texture.size.x.max(1.0);
+            let img_h = texture.size.y.max(1.0);
+            let img_a = img_w / img_h;
+            let scr_a = screen.width() / screen.height().max(1.0);
+            let uv = if img_a > scr_a {
+                let vw = scr_a / img_a;
+                let x = (1.0 - vw) / 2.0;
+                egui::Rect::from_min_max(egui::pos2(x, 0.0), egui::pos2(x + vw, 1.0))
+            } else {
+                let vh = img_a / scr_a;
+                let y = (1.0 - vh) / 2.0;
+                egui::Rect::from_min_max(egui::pos2(0.0, y), egui::pos2(1.0, y + vh))
+            };
+            painter.image(texture.id, screen, uv, Color32::WHITE);
+        }
+        Ok(_) => ctx.request_repaint(),
+        Err(_) => {}
+    }
+    painter.rect_filled(screen, Rounding::ZERO, Color32::from_black_alpha((fx.dim * 255.0) as u8));
 }
 
 impl App {
