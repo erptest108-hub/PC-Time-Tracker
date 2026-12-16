@@ -1,4 +1,5 @@
-//! The application: state, sidebar, and every page.
+//! Application shell: state, navigation, overview, history, insights,
+//! appearance and settings. The Games and Apps pages live in library.rs.
 
 use chrono::{Datelike, Duration as CDur, Local, NaiveDate};
 use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, FontId, Layout, Margin, RichText, Rounding, Sense, Stroke, Ui};
@@ -8,23 +9,26 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::db::{AppRow, Db, ALL_FROM};
+use crate::db::{AppRow, Db, RecentSession, ALL_FROM, ALL_TO};
+use crate::library::{fmt_ts, now_ts, LibState};
 use crate::system::{self, Tray};
 use crate::theme::{contrast, mix, Theme};
-use crate::tracker::TrackerState;
+use crate::tracker::{LiveSession, TrackerState};
 use crate::widgets::*;
 
-const WARN: Color32 = Color32::from_rgb(239, 68, 68);
-const GOOD: Color32 = Color32::from_rgb(74, 222, 128);
+pub const GOOD: Color32 = Color32::from_rgb(74, 222, 128);
+pub const WARN: Color32 = Color32::from_rgb(239, 68, 68);
 const UP: Color32 = Color32::from_rgb(251, 146, 60);
 
 fn ds(d: NaiveDate) -> String {
     d.format("%Y-%m-%d").to_string()
 }
+
 fn add_months(d: NaiveDate, n: i32) -> NaiveDate {
     let total = d.year() * 12 + d.month0() as i32 + n;
     NaiveDate::from_ymd_opt(total.div_euclid(12), (total.rem_euclid(12) + 1) as u32, 1).unwrap_or(d)
 }
+
 fn first_of_month(d: NaiveDate) -> NaiveDate {
     NaiveDate::from_ymd_opt(d.year(), d.month(), 1).unwrap_or(d)
 }
@@ -32,7 +36,7 @@ fn first_of_month(d: NaiveDate) -> NaiveDate {
 // ---------------------------------------------------------------- settings
 
 #[derive(Clone, PartialEq)]
-pub struct Cfg {
+pub(crate) struct Cfg {
     pub idle_minutes: u64,
     pub close_to_tray: bool,
     pub start_minimized: bool,
@@ -44,7 +48,7 @@ pub struct Cfg {
 }
 
 impl Cfg {
-    pub fn load(db: &Db) -> Cfg {
+    pub(crate) fn load(db: &Db) -> Cfg {
         let b = |k: &str, d: bool| db.get_setting(k).map(|v| v == "1").unwrap_or(d);
         let n = |k: &str, d: u64| db.get_setting(k).and_then(|v| v.parse().ok()).unwrap_or(d);
         Cfg {
@@ -70,7 +74,7 @@ impl Cfg {
         let _ = db.set_setting("limit_popup", f(self.limit_popup));
     }
 
-    pub fn push_to_tracker(&self, st: &TrackerState) {
+    pub(crate) fn push_to_tracker(&self, st: &TrackerState) {
         st.idle_threshold_secs.store(self.idle_minutes * 60, Ordering::Relaxed);
         st.game_limit_secs.store(self.game_limit_min * 60, Ordering::Relaxed);
         st.total_limit_secs.store(self.total_limit_min * 60, Ordering::Relaxed);
@@ -81,7 +85,7 @@ impl Cfg {
 // ---------------------------------------------------------------- enums
 
 #[derive(PartialEq, Clone, Copy)]
-enum Tab {
+pub(crate) enum Tab {
     Overview,
     Games,
     Apps,
@@ -93,6 +97,7 @@ enum Tab {
 
 impl Tab {
     const ALL: [Tab; 7] = [Tab::Overview, Tab::Games, Tab::Apps, Tab::History, Tab::Insights, Tab::Appearance, Tab::Settings];
+
     fn title(self) -> &'static str {
         match self {
             Tab::Overview => "Overview",
@@ -104,6 +109,7 @@ impl Tab {
             Tab::Settings => "Settings",
         }
     }
+
     fn icon(self) -> &'static str {
         match self {
             Tab::Overview => "📊",
@@ -115,13 +121,14 @@ impl Tab {
             Tab::Settings => "⚙",
         }
     }
+
     fn has_range(self) -> bool {
         matches!(self, Tab::Overview | Tab::Games | Tab::Apps | Tab::Insights)
     }
 }
 
 #[derive(PartialEq, Clone, Copy)]
-enum Range {
+pub(crate) enum Range {
     Today,
     Week,
     Month,
@@ -132,6 +139,7 @@ enum Range {
 
 impl Range {
     const ALL: [Range; 6] = [Range::Today, Range::Week, Range::Month, Range::Quarter, Range::Year, Range::All];
+
     fn label(self) -> &'static str {
         match self {
             Range::Today => "Today",
@@ -142,6 +150,7 @@ impl Range {
             Range::All => "All time",
         }
     }
+
     fn days_back(self) -> Option<i64> {
         match self {
             Range::Today => Some(1),
@@ -152,6 +161,7 @@ impl Range {
             Range::All => None,
         }
     }
+
     fn bounds(self) -> (String, String) {
         let today = Local::now().date_naive();
         match self.days_back() {
@@ -159,12 +169,14 @@ impl Range {
             None => (ALL_FROM.to_string(), ds(today)),
         }
     }
+
     /// The period of the same length right before this one (for "vs previous").
     fn prev_bounds(self) -> Option<(String, String)> {
         let n = self.days_back()?;
         let today = Local::now().date_naive();
         Some((ds(today - CDur::days(2 * n - 1)), ds(today - CDur::days(n))))
     }
+
     fn chart_days(self) -> i64 {
         match self {
             Range::Today | Range::Week => 7,
@@ -174,42 +186,35 @@ impl Range {
     }
 }
 
-enum Action {
-    SetCategory(i64, String),
-    Delete(i64),
-    Ignore(i64),
-    Rename(i64, String),
-}
-
 // ---------------------------------------------------------------- app state
 
 pub struct App {
-    pub db: Db,
-    pub state: Arc<TrackerState>,
-    pub data_dir: PathBuf,
-    pub theme: Theme,
-    pub cfg: Cfg,
-    pub tray: Option<Tray>,
+    pub(crate) db: Db,
+    pub(crate) state: Arc<TrackerState>,
+    pub(crate) data_dir: PathBuf,
+    pub(crate) theme: Theme,
+    pub(crate) cfg: Cfg,
+    pub(crate) tray: Option<Tray>,
 
-    tab: Tab,
-    range: Range,
-    rows: Vec<AppRow>,
-    prev_total: Option<i64>,
-    days: HashMap<String, (i64, i64)>, // every day ever recorded: (games, apps)
-    hourly: [i64; 24],
-    ignored: Vec<AppRow>,
+    pub(crate) tab: Tab,
+    pub(crate) range: Range,
+    pub(crate) rows: Vec<AppRow>,
+    pub(crate) recent: Vec<RecentSession>,
+    pub(crate) live: Option<LiveSession>,
+    pub(crate) prev_total: Option<i64>,
+    pub(crate) days: HashMap<String, (i64, i64)>, // every day ever recorded: (games, apps)
+    pub(crate) hourly: [i64; 24],
+    pub(crate) ignored: Vec<AppRow>,
+    pub(crate) lib: LibState,
 
-    search: String,
-    sort_by_name: bool,
-    new_input: String,
-    cal_month: NaiveDate,
-    selected: NaiveDate,
-    day_rows: Vec<AppRow>,
+    pub(crate) cal_month: NaiveDate,
+    pub(crate) selected: NaiveDate,
+    pub(crate) day_rows: Vec<AppRow>,
 
-    renaming: Option<(i64, String)>,
-    confirm_erase: bool,
-    toast: Option<(String, Instant)>,
-    last_refresh: Instant,
+    pub(crate) renaming: Option<(i64, String)>,
+    pub(crate) confirm_erase: bool,
+    pub(crate) toast: Option<(String, Instant)>,
+    pub(crate) last_refresh: Instant,
 }
 
 impl App {
@@ -222,16 +227,16 @@ impl App {
             theme,
             cfg,
             tray,
-            tab: Tab::Overview,
-            range: Range::Today,
+            tab: Tab::Games,
+            range: Range::Week,
             rows: Vec::new(),
+            recent: Vec::new(),
+            live: None,
             prev_total: None,
             days: HashMap::new(),
             hourly: [0; 24],
             ignored: Vec::new(),
-            search: String::new(),
-            sort_by_name: false,
-            new_input: String::new(),
+            lib: LibState::default(),
             cal_month: first_of_month(today),
             selected: today,
             day_rows: Vec::new(),
@@ -244,14 +249,14 @@ impl App {
         app
     }
 
-    fn refresh(&mut self) {
+    pub(crate) fn refresh(&mut self) {
         let (f, t) = self.range.bounds();
         self.rows = self.db.list_usage(&f, &t).unwrap_or_default();
         self.prev_total = self.range.prev_bounds().map(|(pf, pt)| self.db.total_seconds(&pf, &pt));
         self.hourly = self.db.hourly(&f, &t);
         self.days = self
             .db
-            .daily_totals(ALL_FROM, "9999-12-31")
+            .daily_totals(ALL_FROM, ALL_TO)
             .unwrap_or_default()
             .into_iter()
             .map(|(d, g, a)| (d, (g, a)))
@@ -264,10 +269,12 @@ impl App {
             .filter(|r| r.seconds > 0)
             .collect();
         self.ignored = self.db.list_ignored().unwrap_or_default();
+        self.recent = self.db.recent_sessions(12).unwrap_or_default();
+        self.live = self.state.live.lock().ok().and_then(|l| l.clone());
         self.last_refresh = Instant::now();
     }
 
-    fn toast(&mut self, msg: impl Into<String>) {
+    pub(crate) fn toast(&mut self, msg: impl Into<String>) {
         self.toast = Some((msg.into(), Instant::now()));
     }
 
@@ -281,55 +288,6 @@ impl App {
         self.days.get(&ds(d)).copied().unwrap_or((0, 0))
     }
 
-    // ------------------------------------------------------------ adding programs
-
-    fn browse(&mut self, category: &str) {
-        let title = if category == "game" { "Select game program(s) (.exe)" } else { "Select program(s) (.exe)" };
-        if let Some(files) = rfd::FileDialog::new().set_title(title).add_filter("Programs (.exe)", &["exe"]).pick_files() {
-            self.add_paths(files, category);
-        }
-    }
-
-    fn add_paths(&mut self, paths: Vec<PathBuf>, category: &str) {
-        let (mut added, mut skipped) = (0, 0);
-        for p in paths {
-            let s = p.to_string_lossy().to_string();
-            if !s.to_lowercase().ends_with(".exe") {
-                skipped += 1;
-                continue;
-            }
-            if let Ok(id) = self.db.ensure_app(&detect_key(&s), &s) {
-                let _ = self.db.set_category(id, category);
-                added += 1;
-            }
-        }
-        let mut msg = format!("Added {added} program(s)");
-        if skipped > 0 {
-            msg.push_str(&format!(" - skipped {skipped} (only .exe files work)"));
-        }
-        self.toast(msg);
-        self.refresh();
-    }
-
-    fn add_by_name(&mut self, category: &str) {
-        let input = self.new_input.trim().trim_matches('"').to_string();
-        if input.is_empty() {
-            return;
-        }
-        let (exe, path) = if input.contains('\\') || input.contains('/') {
-            (detect_key(&input), input.clone())
-        } else {
-            (input.to_lowercase(), String::new())
-        };
-        let exe = if exe.ends_with(".exe") { exe } else { format!("{exe}.exe") };
-        if let Ok(id) = self.db.ensure_app(&exe, &path) {
-            let _ = self.db.set_category(id, category);
-        }
-        self.new_input.clear();
-        self.toast(format!("Added {exe}"));
-        self.refresh();
-    }
-
     fn handle_drops(&mut self, ctx: &egui::Context) {
         let files = ctx.input(|i| i.raw.dropped_files.clone());
         if files.is_empty() {
@@ -340,41 +298,18 @@ impl App {
         self.add_paths(paths, cat);
     }
 
-    fn apply_actions(&mut self, actions: Vec<Action>) {
-        if actions.is_empty() {
-            return;
-        }
-        for a in actions {
-            match a {
-                Action::SetCategory(id, c) => {
-                    let _ = self.db.set_category(id, &c);
-                }
-                Action::Delete(id) => {
-                    let _ = self.db.delete_app(id);
-                }
-                Action::Ignore(id) => {
-                    let _ = self.db.set_ignored(id, true);
-                    self.toast("Won't be tracked anymore. Undo it in Settings > Not tracked.");
-                }
-                Action::Rename(id, name) => self.renaming = Some((id, name)),
-            }
-        }
-        self.refresh();
-    }
-
-    // ------------------------------------------------------------ sidebar & header
+    // ------------------------------------------------------------ shell
 
     fn sidebar(&mut self, ctx: &egui::Context) {
         let th = self.theme.clone();
         egui::SidePanel::left("nav")
-            .exact_width(216.0)
+            .exact_width(224.0)
             .resizable(false)
             .frame(egui::Frame::none().fill(th.side).inner_margin(Margin::same(14.0)))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("◔").size(30.0).color(th.accent));
                     ui.vertical(|ui| {
-                        ui.add_space(2.0);
                         ui.label(RichText::new("PC Time").size(16.0).strong().color(th.text));
                         ui.label(RichText::new("Tracker").size(12.0).color(th.muted));
                     });
@@ -390,12 +325,19 @@ impl App {
 
                 ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
                     let paused = self.state.paused.load(Ordering::Relaxed);
-                    let now = self.state.current.lock().map(|s| s.clone()).unwrap_or_default();
-                    let (dot, text) = match now.as_str() {
-                        "Paused" => (UP, "Paused".to_string()),
-                        "Idle" => (th.muted, "Idle".to_string()),
-                        "-" => (th.muted, "Nothing tracked".to_string()),
-                        s => (GOOD, s.to_string()),
+                    let (dot, text) = if paused {
+                        (UP, "Paused".to_string())
+                    } else if let Some(l) = &self.live {
+                        let name = self
+                            .rows
+                            .iter()
+                            .find(|r| r.key == l.key)
+                            .map(|r| r.name.clone())
+                            .unwrap_or_else(|| "Playing".to_string());
+                        (GOOD, name)
+                    } else {
+                        let cur = self.state.current.lock().map(|s| s.clone()).unwrap_or_default();
+                        (th.muted, if cur == "-" { "Nothing tracked".to_string() } else { cur })
                     };
                     let (g, a) = self.day_total(Local::now().date_naive());
                     card_with(ui, &th, 12.0, |ui| {
@@ -449,7 +391,10 @@ impl App {
 
     fn goals_card(&self, ui: &mut Ui, th: &Theme) {
         let (g, a) = self.day_total(Local::now().date_naive());
-        let goals = [("Games today", g, self.cfg.game_limit_min * 60, th.game), ("Screen time today", g + a, self.cfg.total_limit_min * 60, th.accent)];
+        let goals = [
+            ("Games today", g, self.cfg.game_limit_min * 60, th.game),
+            ("Screen time today", g + a, self.cfg.total_limit_min * 60, th.accent),
+        ];
         if goals.iter().all(|x| x.2 == 0) {
             return;
         }
@@ -462,7 +407,8 @@ impl App {
                 let over = used >= limit as i64;
                 ui.horizontal(|ui| {
                     ui.add_sized([150.0, 20.0], egui::Label::new(RichText::new(name).color(th.muted)));
-                    bar(ui, th, used as f32 / limit as f32, if over { WARN } else { color }, (ui.available_width() - 160.0).max(60.0), 12.0);
+                    let w = (ui.available_width() - 160.0).max(60.0);
+                    bar(ui, th, used as f32 / limit as f32, if over { WARN } else { color }, w, 12.0);
                     let txt = format!("{} / {}", fmt_dur(used), fmt_dur(limit as i64));
                     ui.label(RichText::new(txt).color(if over { WARN } else { th.text }));
                 });
@@ -526,117 +472,25 @@ impl App {
                 });
             });
         });
-    }
-
-    // ------------------------------------------------------------ games / apps
-
-    fn category_tab(&mut self, ui: &mut Ui, category: &'static str) {
-        let th = self.theme.clone();
-        let is_game = category == "game";
-
-        card(ui, &th, |ui| {
-            ui.horizontal(|ui| {
-                let label = if is_game { "＋  Browse for game…" } else { "＋  Browse for program…" };
-                if primary_button(ui, &th, label) {
-                    self.browse(category);
-                }
-                ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Search…").desired_width(200.0));
-                egui::ComboBox::from_id_source("sort")
-                    .selected_text(if self.sort_by_name { "Sort: Name" } else { "Sort: Most time" })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.sort_by_name, false, "Most time");
-                        ui.selectable_value(&mut self.sort_by_name, true, "Name");
-                    });
-            });
-            ui.label(
-                RichText::new(if is_game {
-                    "Tip: you can also drag & drop .exe files onto this window. Games from Steam, Epic, GOG, EA, Xbox, Riot and Rockstar are found automatically."
-                } else {
-                    "Every other program you use is tracked here automatically. Drag & drop an .exe to add one by hand."
-                })
-                .small()
-                .color(th.muted),
-            );
-            egui::CollapsingHeader::new("Add by name or path instead").show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.new_input).hint_text("eldenring.exe  or  D:\\Games\\X\\x.exe").desired_width(340.0));
-                    if ui.button("Add").clicked() {
-                        self.add_by_name(category);
-                    }
-                });
-            });
-        });
         ui.add_space(10.0);
 
-        let q = self.search.to_lowercase();
-        let mut rows: Vec<AppRow> = self
-            .rows
-            .iter()
-            .filter(|r| r.category == category && (q.is_empty() || r.name.to_lowercase().contains(&q)))
-            .cloned()
-            .collect();
-        if self.sort_by_name {
-            rows.sort_by_key(|r| r.name.to_lowercase());
-        }
-        let max = rows.iter().map(|r| r.seconds).max().unwrap_or(1).max(1);
-        let color = if is_game { th.game } else { th.app };
-        let mut actions: Vec<Action> = Vec::new();
-
-        for r in &rows {
-            card_with(ui, &th, 10.0, |ui| {
-                ui.horizontal(|ui| {
-                    let (rect, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
-                    ui.painter().circle_filled(rect.center(), 5.0, color);
-                    ui.add_sized([190.0, 22.0], egui::Label::new(RichText::new(&r.name).strong().color(th.text)).truncate())
-                        .on_hover_text(if r.path.is_empty() { r.exe.clone() } else { r.path.clone() });
-                    bar(ui, &th, r.seconds as f32 / max as f32, color, (ui.available_width() - 270.0).max(60.0), 12.0);
-                    ui.add_sized([74.0, 22.0], egui::Label::new(RichText::new(fmt_dur(r.seconds)).color(th.text)));
-
-                    if r.suggested && !is_game {
-                        if ui.small_button("Mark as game?").on_hover_text("Seen running fullscreen").clicked() {
-                            actions.push(Action::SetCategory(r.id, "game".into()));
-                        }
-                    }
-                    let mut cat = r.category.clone();
-                    egui::ComboBox::from_id_source(("cat", r.id))
-                        .width(70.0)
-                        .selected_text(if cat == "game" { "Game" } else { "App" })
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut cat, "game".to_string(), "Game");
-                            ui.selectable_value(&mut cat, "app".to_string(), "App");
-                        });
-                    if cat != r.category {
-                        actions.push(Action::SetCategory(r.id, cat));
-                    }
-                    ui.menu_button("⋮", |ui| {
-                        if ui.button("Rename…").clicked() {
-                            actions.push(Action::Rename(r.id, r.name.clone()));
-                            ui.close_menu();
-                        }
-                        if ui.button("Stop tracking this program").clicked() {
-                            actions.push(Action::Ignore(r.id));
-                            ui.close_menu();
-                        }
-                        if ui.button("Delete (and its history)").clicked() {
-                            actions.push(Action::Delete(r.id));
-                            ui.close_menu();
-                        }
-                    });
-                });
-            });
+        card(ui, &th, |ui| {
+            section_title(ui, &th, "Recent sessions");
             ui.add_space(4.0);
-        }
-        if rows.is_empty() {
-            card(ui, &th, |ui| {
-                ui.add_space(14.0);
-                ui.vertical_centered(|ui| {
-                    ui.label(RichText::new(if is_game { "No games yet" } else { "Nothing here yet" }).size(18.0).strong().color(th.text));
-                    ui.label(RichText::new(if is_game { "Click “Browse for game…” or drop a game's .exe here." } else { "Programs appear as you use them." }).color(th.muted));
+            if self.recent.is_empty() {
+                ui.label(RichText::new("No sessions yet. Open a game or app and they will appear here.").color(th.muted));
+            }
+            for s in &self.recent {
+                ui.horizontal(|ui| {
+                    let color = if s.category == "game" { th.game } else { th.app };
+                    let (dot, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+                    ui.painter().circle_filled(dot.center(), 4.5, color);
+                    ui.add_sized([240.0, 20.0], egui::Label::new(RichText::new(&s.name).color(th.text)).truncate());
+                    ui.add_sized([150.0, 20.0], egui::Label::new(RichText::new(fmt_ts(s.start)).color(th.muted)));
+                    ui.label(RichText::new(fmt_dur((s.end - s.start).max(0))).color(th.text));
                 });
-                ui.add_space(14.0);
-            });
-        }
-        self.apply_actions(actions);
+            }
+        });
     }
 
     // ------------------------------------------------------------ history
@@ -660,14 +514,17 @@ impl App {
             }
             let first = self.days.keys().min().and_then(|k| NaiveDate::parse_from_str(k, "%Y-%m-%d").ok());
             if let Some(f) = first {
-                if ui.button("Jump to first day").on_hover_text(format!("Your history starts {}", f.format("%d %b %Y"))).clicked() {
+                if ui
+                    .button("Jump to first day")
+                    .on_hover_text(format!("Your history starts {}", f.format("%d %b %Y")))
+                    .clicked()
+                {
                     pick = Some(f);
                 }
             }
         });
         ui.add_space(6.0);
 
-        // month summary
         let first = self.cal_month;
         let dim = (add_months(first, 1) - first).num_days() as u32;
         let month_days: Vec<(NaiveDate, i64)> = (0..dim)
@@ -682,17 +539,35 @@ impl App {
         let max_day = month_days.iter().map(|x| x.1).max().unwrap_or(0);
         ui.columns(3, |c| {
             stat_card(&mut c[0], &th, "Month total", month_total, th.accent, None);
-            stat_card(&mut c[1], &th, "Average per active day", if active > 0 { month_total / active } else { 0 }, th.app, Some((format!("{active} active day(s)"), th.muted)));
-            let best = month_days.iter().max_by_key(|x| x.1).filter(|x| x.1 > 0).map(|x| (format!("Busiest: {}", x.0.format("%a %d %b")), th.muted));
+            stat_card(
+                &mut c[1],
+                &th,
+                "Average per active day",
+                if active > 0 { month_total / active } else { 0 },
+                th.app,
+                Some((format!("{active} active day(s)"), th.muted)),
+            );
+            let best = month_days
+                .iter()
+                .max_by_key(|x| x.1)
+                .filter(|x| x.1 > 0)
+                .map(|x| (format!("Busiest: {}", x.0.format("%a %d %b")), th.muted));
             stat_card(&mut c[2], &th, "Busiest day", max_day, th.game, best);
         });
         ui.add_space(10.0);
 
         ui.columns(2, |c| {
-            // ---- calendar
             card(&mut c[0], &th, |ui| {
-                let offset = (if self.cfg.week_monday { first.weekday().num_days_from_monday() } else { first.weekday().num_days_from_sunday() }) as usize;
-                let names = if self.cfg.week_monday { ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"] } else { ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] };
+                let offset = (if self.cfg.week_monday {
+                    first.weekday().num_days_from_monday()
+                } else {
+                    first.weekday().num_days_from_sunday()
+                }) as usize;
+                let names = if self.cfg.week_monday {
+                    ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+                } else {
+                    ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+                };
                 let gap = 5.0;
                 let cw = ((ui.available_width() - gap * 6.0) / 7.0).floor().max(30.0);
                 let ch = (cw * 0.85).max(44.0);
@@ -744,7 +619,6 @@ impl App {
                 }
             });
 
-            // ---- selected day
             card(&mut c[1], &th, |ui| {
                 let (g, a) = self.day_total(self.selected);
                 ui.label(RichText::new(self.selected.format("%A, %d %B %Y").to_string()).size(17.0).strong().color(th.text));
@@ -763,27 +637,42 @@ impl App {
         });
         ui.add_space(10.0);
 
-        // ---- year heatmap
         card(ui, &th, |ui| {
             section_title(ui, &th, "Past year at a glance");
             ui.label(RichText::new("Darker = more screen time. Click any square to open that day.").small().color(th.muted));
             ui.add_space(6.0);
-            let idx_of = |d: NaiveDate| -> i64 { (if self.cfg.week_monday { d.weekday().num_days_from_monday() } else { d.weekday().num_days_from_sunday() }) as i64 };
+            let idx_of = |d: NaiveDate| -> i64 {
+                (if self.cfg.week_monday { d.weekday().num_days_from_monday() } else { d.weekday().num_days_from_sunday() }) as i64
+            };
             let start = today - CDur::days(idx_of(today) + 52 * 7);
             let cols = 53.0;
             let gap = 2.0;
             let cs = ((ui.available_width() - 4.0) / cols - gap).clamp(7.0, 16.0);
             let (rect, _) = ui.allocate_exact_size(vec2(cols * (cs + gap), 7.0 * (cs + gap) + 16.0), Sense::hover());
             let total_days = (today - start).num_days();
-            let maxv = (0..=total_days).map(|i| { let (g, a) = self.day_total(start + CDur::days(i)); g + a }).max().unwrap_or(0).max(1);
+            let maxv = (0..=total_days)
+                .map(|i| {
+                    let (g, a) = self.day_total(start + CDur::days(i));
+                    g + a
+                })
+                .max()
+                .unwrap_or(0)
+                .max(1);
             for i in 0..=total_days {
                 let d = start + CDur::days(i);
                 let col = (i / 7) as f32;
                 let row = (i % 7) as f32;
-                let cell = egui::Rect::from_min_size(pos2(rect.left() + col * (cs + gap), rect.top() + 16.0 + row * (cs + gap)), vec2(cs, cs));
+                let cell = egui::Rect::from_min_size(
+                    pos2(rect.left() + col * (cs + gap), rect.top() + 16.0 + row * (cs + gap)),
+                    vec2(cs, cs),
+                );
                 let (g, a) = self.day_total(d);
                 let tot = g + a;
-                let fill = if tot > 0 { mix(th.cell(), th.accent, 0.25 + 0.75 * (tot as f32 / maxv as f32).sqrt()) } else { th.cell() };
+                let fill = if tot > 0 {
+                    mix(th.cell(), th.accent, 0.25 + 0.75 * (tot as f32 / maxv as f32).sqrt())
+                } else {
+                    th.cell()
+                };
                 ui.painter().rect_filled(cell, Rounding::same(2.0), fill);
                 if d == self.selected {
                     ui.painter().rect_stroke(cell, Rounding::same(2.0), Stroke::new(1.5, th.text));
@@ -834,9 +723,10 @@ impl App {
             _ => 0,
         };
 
+        let game_sessions: i64 = self.rows.iter().filter(|r| r.category == "game").map(|r| r.sessions).sum();
         ui.columns(4, |c| {
             stat_card(&mut c[0], &th, "Total tracked (all time)", total, th.accent, Some((format!("{} days recorded", dates.len()), th.muted)));
-            stat_card(&mut c[1], &th, "Average per active day", avg, th.app, None);
+            stat_card(&mut c[1], &th, "Average per active day", avg, th.app, Some((format!("{game_sessions} game sessions in range"), th.muted)));
             let b = best.map(|(d, _)| (d.format("%d %b %Y").to_string(), th.muted));
             stat_card(&mut c[2], &th, "Record day", best.map(|x| x.1).unwrap_or(0), th.game, b);
             card(&mut c[3], &th, |ui| {
@@ -847,7 +737,6 @@ impl App {
         });
         ui.add_space(10.0);
 
-        // average per weekday
         let mut sums = [0i64; 7];
         let mut counts = [0i64; 7];
         for (d, t) in &dates {
@@ -856,7 +745,9 @@ impl App {
             counts[i] += 1;
         }
         let names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
-        let wk: Vec<(String, i64)> = (0..7).map(|i| (names[i].to_string(), if counts[i] > 0 { sums[i] / counts[i] } else { 0 })).collect();
+        let wk: Vec<(String, i64)> = (0..7)
+            .map(|i| (names[i].to_string(), if counts[i] > 0 { sums[i] / counts[i] } else { 0 }))
+            .collect();
         let hr: Vec<(String, i64)> = (0..24).map(|h| (format!("{h}"), self.hourly[h])).collect();
 
         ui.columns(2, |c| {
@@ -904,7 +795,11 @@ impl App {
                     }
                     ui.painter().text(rect.left_bottom() + vec2(10.0, -8.0), Align2::LEFT_BOTTOM, &p.name, FontId::proportional(14.0), p.text);
                     let selected = th.name == p.name;
-                    ui.painter().rect_stroke(rect, pr, Stroke::new(if selected { 2.5 } else { 1.0 }, if selected { th.accent } else { th.border() }));
+                    ui.painter().rect_stroke(
+                        rect,
+                        pr,
+                        Stroke::new(if selected { 2.5 } else { 1.0 }, if selected { th.accent } else { th.border() }),
+                    );
                     if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                         chosen = Some(p);
                     }
@@ -951,7 +846,7 @@ impl App {
         });
         if self.theme != before {
             if self.theme.name == before.name {
-                self.theme.name = "Custom".to_string(); // edited by hand
+                self.theme.name = "Custom".to_string();
             }
             self.save_theme(&ctx);
         }
@@ -982,7 +877,7 @@ impl App {
             if ui.checkbox(&mut paused, "Pause tracking").changed() {
                 self.state.paused.store(paused, Ordering::Relaxed);
             }
-            ui.add(egui::Slider::new(&mut self.cfg.idle_minutes, 1..=60).text("Stop counting after idle (minutes)"));
+            ui.add(egui::Slider::new(&mut self.cfg.idle_minutes, 1..=60).text("A game/app session ends after idle (minutes)"));
             ui.checkbox(&mut self.cfg.week_monday, "Weeks start on Monday");
         });
         ui.add_space(10.0);
@@ -999,7 +894,8 @@ impl App {
         if self.cfg != before {
             self.cfg.save(&self.db);
             self.cfg.push_to_tracker(&self.state);
-            let auto_changed = self.cfg.autostart != before.autostart || (self.cfg.autostart && self.cfg.start_minimized != before.start_minimized);
+            let auto_changed = self.cfg.autostart != before.autostart
+                || (self.cfg.autostart && self.cfg.start_minimized != before.start_minimized);
             if auto_changed {
                 if let Err(e) = system::set_autostart(self.cfg.autostart, self.cfg.start_minimized) {
                     self.toast(format!("Could not change startup entry: {e}"));
@@ -1057,7 +953,11 @@ impl App {
     }
 
     fn export_csv(&mut self) {
-        let Some(path) = rfd::FileDialog::new().set_file_name("pc-time-tracker-history.csv").add_filter("CSV", &["csv"]).save_file() else {
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name("pc-time-tracker-history.csv")
+            .add_filter("CSV", &["csv"])
+            .save_file()
+        else {
             return;
         };
         let mut out = String::from("\u{feff}date,program,category,seconds,duration\n");
@@ -1071,7 +971,11 @@ impl App {
     }
 
     fn backup(&mut self) {
-        let Some(path) = rfd::FileDialog::new().set_file_name("usage-backup.db").add_filter("Database", &["db"]).save_file() else {
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name("usage-backup.db")
+            .add_filter("Database", &["db"])
+            .save_file()
+        else {
             return;
         };
         match self.db.backup_to(&path) {
@@ -1087,19 +991,23 @@ impl App {
 
         if let Some((id, mut name)) = self.renaming.take() {
             let (mut keep, mut save) = (true, false);
-            egui::Window::new("Rename").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
-                let resp = ui.add(egui::TextEdit::singleline(&mut name).desired_width(280.0));
-                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                ui.horizontal(|ui| {
-                    if primary_button(ui, &th, "Save") || enter {
-                        save = true;
-                        keep = false;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        keep = false;
-                    }
+            egui::Window::new("Rename")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    let resp = ui.add(egui::TextEdit::singleline(&mut name).desired_width(280.0));
+                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    ui.horizontal(|ui| {
+                        if primary_button(ui, &th, "Save") || enter {
+                            save = true;
+                            keep = false;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            keep = false;
+                        }
+                    });
                 });
-            });
             if save && !name.trim().is_empty() {
                 let _ = self.db.rename_app(id, name.trim());
                 self.refresh();
@@ -1111,20 +1019,24 @@ impl App {
 
         if self.confirm_erase {
             let mut close = false;
-            egui::Window::new("Erase history?").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
-                ui.label("This permanently deletes ALL recorded usage, every day, every program.");
-                ui.label(RichText::new("Tip: use “Back up database…” first.").small().color(th.muted));
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui.add(egui::Button::new(RichText::new("Yes, erase everything").color(Color32::WHITE)).fill(WARN)).clicked() {
-                        let _ = self.db.erase_usage();
-                        close = true;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        close = true;
-                    }
+            egui::Window::new("Erase history?")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.label("This permanently deletes ALL recorded usage, every day, every program and session.");
+                    ui.label(RichText::new("Tip: use “Back up database…” first.").small().color(th.muted));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(egui::Button::new(RichText::new("Yes, erase everything").color(Color32::WHITE)).fill(WARN)).clicked() {
+                            let _ = self.db.erase_usage();
+                            close = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            close = true;
+                        }
+                    });
                 });
-            });
             if close {
                 self.confirm_erase = false;
                 self.refresh();
@@ -1136,12 +1048,14 @@ impl App {
             self.toast = None;
         }
         if let Some((msg, _)) = self.toast.clone() {
-            egui::Area::new(egui::Id::new("toast")).anchor(Align2::RIGHT_BOTTOM, [-20.0, -20.0]).show(ctx, |ui| {
-                card_with(ui, &th, 12.0, |ui| {
-                    ui.set_max_width(360.0);
-                    ui.label(RichText::new(msg).color(th.text));
+            egui::Area::new(egui::Id::new("toast"))
+                .anchor(Align2::RIGHT_BOTTOM, [-20.0, -20.0])
+                .show(ctx, |ui| {
+                    card_with(ui, &th, 12.0, |ui| {
+                        ui.set_max_width(360.0);
+                        ui.label(RichText::new(msg).color(th.text));
+                    });
                 });
-            });
             ctx.request_repaint_after(Duration::from_millis(500));
         }
     }
@@ -1164,31 +1078,38 @@ impl eframe::App for App {
 
         let paused = self.state.paused.load(Ordering::Relaxed);
         let (g, a) = self.day_total(Local::now().date_naive());
+        let tip = if paused {
+            "PC Time Tracker - paused".to_string()
+        } else {
+            format!("PC Time Tracker - today {}", fmt_dur(g + a))
+        };
         if let Some(t) = self.tray.as_mut() {
-            t.sync(paused, &format!("PC Time Tracker - today {}", fmt_dur(g + a)));
+            t.sync(paused, &tip);
         }
 
         self.sidebar(ctx);
         let th = self.theme.clone();
-        egui::CentralPanel::default().frame(egui::Frame::none().fill(th.bg).inner_margin(Margin::symmetric(24.0, 18.0))).show(ctx, |ui| {
-            self.header(ui);
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                match self.tab {
-                    Tab::Overview => self.page_overview(ui),
-                    Tab::Games => self.category_tab(ui, "game"),
-                    Tab::Apps => self.category_tab(ui, "app"),
-                    Tab::History => self.page_history(ui),
-                    Tab::Insights => self.page_insights(ui),
-                    Tab::Appearance => self.page_appearance(ui),
-                    Tab::Settings => self.page_settings(ui),
-                }
-                ui.add_space(20.0);
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(th.bg).inner_margin(Margin::symmetric(24.0, 18.0)))
+            .show(ctx, |ui| {
+                self.header(ui);
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    match self.tab {
+                        Tab::Overview => self.page_overview(ui),
+                        Tab::Games => self.page_games(ui),
+                        Tab::Apps => self.page_apps(ui),
+                        Tab::History => self.page_history(ui),
+                        Tab::Insights => self.page_insights(ui),
+                        Tab::Appearance => self.page_appearance(ui),
+                        Tab::Settings => self.page_settings(ui),
+                    }
+                    ui.add_space(20.0);
+                });
             });
-        });
         self.popups(ctx);
 
-        // Low power: redraw every 2 seconds (input events still repaint instantly).
-        ctx.request_repaint_after(Duration::from_secs(2));
+        // Low power, but fast enough that the "Running" timers tick every second.
+        ctx.request_repaint_after(Duration::from_secs(1));
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -1199,10 +1120,6 @@ impl eframe::App for App {
 }
 
 // ---------------------------------------------------------------- helpers
-
-fn detect_key(path: &str) -> String {
-    crate::detect::exe_key(path)
-}
 
 fn pct_of(part: i64, total: i64) -> String {
     if total <= 0 {
@@ -1218,7 +1135,11 @@ fn nav_item(ui: &mut Ui, th: &Theme, label: &str, selected: bool) -> bool {
     let r = Rounding::same(th.rounding);
     if selected {
         ui.painter().rect_filled(rect, r, mix(th.side, th.accent, 0.28));
-        ui.painter().rect_filled(egui::Rect::from_min_size(rect.min + vec2(0.0, 8.0), vec2(4.0, rect.height() - 16.0)), Rounding::same(2.0), th.accent);
+        ui.painter().rect_filled(
+            egui::Rect::from_min_size(rect.min + vec2(0.0, 8.0), vec2(4.0, rect.height() - 16.0)),
+            Rounding::same(2.0),
+            th.accent,
+        );
     } else if resp.hovered() {
         ui.painter().rect_filled(rect, r, mix(th.side, th.text, 0.07));
     }
@@ -1237,8 +1158,9 @@ fn activity_list(ui: &mut Ui, th: &Theme, rows: &[AppRow], limit: usize) {
     for r in shown {
         ui.horizontal(|ui| {
             let color = if r.category == "game" { th.game } else { th.app };
-            ui.add_sized([150.0, 20.0], egui::Label::new(RichText::new(&r.name).color(th.text)).truncate());
-            bar(ui, th, r.seconds as f32 / max as f32, color, (ui.available_width() - 80.0).max(40.0), 10.0);
+            ui.add_sized([170.0, 20.0], egui::Label::new(RichText::new(&r.name).color(th.text)).truncate());
+            let w = (ui.available_width() - 80.0).max(40.0);
+            bar(ui, th, r.seconds as f32 / max as f32, color, w, 10.0);
             ui.add_sized([70.0, 20.0], egui::Label::new(RichText::new(fmt_dur(r.seconds)).color(th.muted)));
         });
     }
@@ -1251,7 +1173,10 @@ fn color_row(ui: &mut Ui, label: &str, color: &mut Color32) {
 
 fn random_theme(current: &Theme) -> Theme {
     use egui::ecolor::Hsva;
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(1234567);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(1_234_567);
     let h = (nanos % 1000) as f32 / 1000.0;
     let c = |h: f32, s: f32, v: f32| {
         let [r, g, b] = Hsva::new(h.rem_euclid(1.0), s, v, 1.0).to_srgb();

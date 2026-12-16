@@ -1,10 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-//! PC Time Tracker - private, themeable screen-time tracking for Windows.
-//! Tracks in the background (system tray), keeps your full history forever.
+//! PC Time Tracker - private, themeable screen-time and game tracking for Windows.
+//! Tracks in the background (system tray) and keeps your full history forever.
 
 mod app;
 mod db;
 mod detect;
+mod library;
 mod system;
 mod theme;
 mod tracker;
@@ -54,8 +55,8 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(system::WINDOW_TITLE)
-            .with_inner_size([1120.0, 760.0])
-            .with_min_inner_size([880.0, 560.0])
+            .with_inner_size([1180.0, 800.0])
+            .with_min_inner_size([900.0, 580.0])
             .with_icon(Arc::new(icon))
             .with_visible(!start_hidden),
         ..Default::default()
