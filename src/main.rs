@@ -6,6 +6,7 @@ mod app;
 mod db;
 mod detect;
 mod library;
+mod media;
 mod system;
 mod theme;
 mod tracker;
@@ -67,6 +68,7 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             theme.apply(&cc.egui_ctx);
+            egui_extras::install_image_loaders(&cc.egui_ctx);
             tracker::spawn(db_path, state.clone(), cc.egui_ctx.clone());
             let tray = system::create_tray(state.clone());
             if tray.is_none() && start_hidden {

@@ -1,19 +1,25 @@
-//! Games library and Apps page.
-//! Games: cover tiles (grid) or rows (list) with favourites, session stats,
-//! a live "Running" timer and a Play button that starts the program.
-//! Apps: a compact list with friendly names; Windows shell processes are hidden.
+//! The gamer shelf: Games library (poster cards, now-playing banner, hero panel)
+//! and the Apps page with each program's own icon.
 
 use chrono::{DateTime, Local, Utc};
 use eframe::egui::{self, vec2, Align, Align2, Color32, FontId, Layout, Margin, Mesh, Rect, RichText, Rounding, Sense, Shape, Stroke, Ui};
 use egui::ecolor::Hsva;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use crate::app::{App, GOOD};
+use crate::app::{App, GOOD, WARN};
 use crate::db::AppRow;
 use crate::detect;
+use crate::media;
 use crate::theme::{mix, Theme};
 use crate::tracker::LiveSession;
 use crate::widgets::*;
+
+const CARD_W: f32 = 200.0;
+const COVER_H: f32 = 290.0;
+const GAP: f32 = 16.0;
 
 #[derive(PartialEq, Clone, Copy)]
 pub(crate) enum LibView {
@@ -37,6 +43,14 @@ pub(crate) enum SortBy {
     Sessions,
 }
 
+/// Result of a background job (icon extraction or cover download).
+pub(crate) struct Done {
+    key: String,
+    kind: &'static str,
+    id: i64,
+    res: Result<String, String>,
+}
+
 pub(crate) struct LibState {
     pub view: LibView,
     pub filter: Filter,
@@ -45,6 +59,12 @@ pub(crate) struct LibState {
     pub show_system: bool,
     pub name_input: String,
     pub app_sort_name: bool,
+    pub selected: Option<i64>,
+    pub rename_buf: String,
+    pub confirm_delete: Option<i64>,
+    pub busy: HashSet<String>,
+    pub failed_icons: HashSet<i64>,
+    pub done: Arc<Mutex<Vec<Done>>>,
 }
 
 impl Default for LibState {
@@ -57,17 +77,29 @@ impl Default for LibState {
             show_system: false,
             name_input: String::new(),
             app_sort_name: false,
+            selected: None,
+            rename_buf: String::new(),
+            confirm_delete: None,
+            busy: HashSet::new(),
+            failed_icons: HashSet::new(),
+            done: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
 
 pub(crate) enum Action {
+    Select(i64),
     SetCategory(i64, String),
+    AskDelete(i64),
     Delete(i64),
     Ignore(i64),
     Rename(i64, String),
+    SaveName(i64, String),
     Favorite(i64, bool),
     Launch(String),
+    PickCover(i64),
+    FindCover(i64, String),
+    RemoveCover(i64),
 }
 
 // ------------------------------------------------------------ small helpers
@@ -109,6 +141,16 @@ fn plural(n: i64, word: &str) -> String {
     if n == 1 { format!("{n} {word}") } else { format!("{n} {word}s") }
 }
 
+fn truncate(s: &str, n: usize) -> String {
+    if s.chars().count() <= n {
+        s.to_string()
+    } else {
+        let mut t: String = s.chars().take(n.saturating_sub(1)).collect();
+        t.push('…');
+        t
+    }
+}
+
 fn sort_label(s: SortBy) -> &'static str {
     match s {
         SortBy::LastPlayed => "Sort: Last played",
@@ -122,14 +164,14 @@ fn hash(s: &str) -> u32 {
     s.bytes().fold(2_166_136_261u32, |h, b| (h ^ b as u32).wrapping_mul(16_777_619))
 }
 
-/// Two colours per title, derived from its name, so every game gets its own cover.
+/// Two colours per title, derived from its name, so every game without a cover gets its own look.
 fn palette(name: &str) -> (Color32, Color32) {
     let h = (hash(name) % 360) as f32 / 360.0;
     let c = |hue: f32, s: f32, v: f32| {
         let [r, g, b] = Hsva::new(hue.rem_euclid(1.0), s, v, 1.0).to_srgb();
         Color32::from_rgb(r, g, b)
     };
-    (c(h, 0.6, 0.7), c(h + 0.09, 0.85, 0.22))
+    (c(h, 0.65, 0.75), c(h + 0.09, 0.9, 0.24))
 }
 
 fn initials(name: &str) -> String {
@@ -142,8 +184,8 @@ fn initials(name: &str) -> String {
     s.to_uppercase()
 }
 
-/// Generated cover art: gradient + soft circles + initials. Works fully offline.
-pub(crate) fn cover(ui: &mut Ui, rect: Rect, name: &str, big: bool) {
+/// Generated poster used when a game has no cover yet.
+fn gradient_cover(ui: &mut Ui, rect: Rect, name: &str) {
     let (top, bottom) = palette(name);
     let painter = ui.painter_at(rect);
     let mut mesh = Mesh::default();
@@ -155,16 +197,26 @@ pub(crate) fn cover(ui: &mut Ui, rect: Rect, name: &str, big: bool) {
     mesh.add_triangle(1, 2, 3);
     painter.add(Shape::mesh(mesh));
     let c = rect.center();
-    let k = rect.height();
-    painter.circle_filled(c + vec2(rect.width() * 0.26, -k * 0.22), k * 0.36, Color32::from_white_alpha(26));
-    painter.circle_filled(c + vec2(-rect.width() * 0.32, k * 0.34), k * 0.24, Color32::from_white_alpha(20));
-    painter.text(
-        c,
-        Align2::CENTER_CENTER,
-        initials(name),
-        FontId::proportional(if big { 48.0 } else { 18.0 }),
-        Color32::from_white_alpha(240),
-    );
+    let k = rect.height().min(rect.width());
+    painter.circle_filled(c + vec2(rect.width() * 0.24, -k * 0.24), k * 0.34, Color32::from_white_alpha(28));
+    painter.circle_filled(c + vec2(-rect.width() * 0.30, k * 0.36), k * 0.22, Color32::from_white_alpha(22));
+    painter.text(c, Align2::CENTER_CENTER, initials(name), FontId::proportional(54.0), Color32::from_white_alpha(235));
+}
+
+/// Shows the chosen picture, or the generated poster when there is none.
+fn art(ui: &mut Ui, rect: Rect, path: Option<PathBuf>, name: &str) {
+    match path {
+        Some(p) => {
+            ui.put(rect, egui::Image::from_uri(media::uri(&p)).fit_to_exact_size(rect.size()));
+        }
+        None => gradient_cover(ui, rect, name),
+    }
+}
+
+/// Pulsing 0..1 value for live indicators.
+fn pulse(ui: &Ui) -> f32 {
+    let t = ui.input(|i| i.time) as f32;
+    0.5 + 0.5 * (t * 5.0).sin()
 }
 
 /// Starts the program directly from its folder (works for Steam/Epic games that run without a launcher).
@@ -197,36 +249,29 @@ fn stat(ui: &mut Ui, th: &Theme, value: &str, label: &str) {
     });
 }
 
-/// Green "Running" strip with a live elapsed timer.
+/// Green strip with a live elapsed timer.
 fn running_pill(ui: &mut Ui, th: &Theme, elapsed: i64, w: f32) {
     let (rect, _) = ui.allocate_exact_size(vec2(w.max(90.0), 30.0), Sense::hover());
+    let a = pulse(ui);
     let p = ui.painter();
     p.rect_filled(rect, Rounding::same(8.0), mix(th.card, GOOD, 0.22));
-    p.circle_filled(rect.left_center() + vec2(14.0, 0.0), 4.5, GOOD);
+    p.circle_filled(rect.left_center() + vec2(14.0, 0.0), 4.0 + a, GOOD);
     p.text(rect.left_center() + vec2(26.0, 0.0), Align2::LEFT_CENTER, "Running", FontId::proportional(13.0), GOOD);
-    p.text(
-        rect.right_center() - vec2(10.0, 0.0),
-        Align2::RIGHT_CENTER,
-        hms(elapsed),
-        FontId::monospace(14.0),
-        th.text,
-    );
-}
-
-fn fav_button(ui: &mut Ui, th: &Theme, r: &AppRow, actions: &mut Vec<Action>) {
-    let on = r.favorite;
-    let text = RichText::new(if on { "★" } else { "☆" })
-        .size(16.0)
-        .color(if on { Color32::GOLD } else { th.muted });
-    if ui.add(egui::Button::new(text).frame(false)).on_hover_text("Favourite").clicked() {
-        actions.push(Action::Favorite(r.id, !on));
-    }
+    p.text(rect.right_center() - vec2(10.0, 0.0), Align2::RIGHT_CENTER, hms(elapsed), FontId::monospace(14.0), th.text);
 }
 
 fn row_menu(ui: &mut Ui, r: &AppRow, actions: &mut Vec<Action>) {
     ui.menu_button("⋮", |ui| {
         if ui.button("Rename…").clicked() {
             actions.push(Action::Rename(r.id, r.name.clone()));
+            ui.close_menu();
+        }
+        if ui.button("Set cover…").clicked() {
+            actions.push(Action::PickCover(r.id));
+            ui.close_menu();
+        }
+        if ui.button("Find cover online").clicked() {
+            actions.push(Action::FindCover(r.id, r.name.clone()));
             ui.close_menu();
         }
         let other = if r.category == "game" { "app" } else { "game" };
@@ -240,92 +285,259 @@ fn row_menu(ui: &mut Ui, r: &AppRow, actions: &mut Vec<Action>) {
             ui.close_menu();
         }
         if ui.button("Delete (and its history)").clicked() {
-            actions.push(Action::Delete(r.id));
+            actions.push(Action::AskDelete(r.id));
             ui.close_menu();
         }
     });
 }
 
-fn footer(ui: &mut Ui, th: &Theme, r: &AppRow, running: Option<&LiveSession>, now: i64, actions: &mut Vec<Action>) {
-    ui.horizontal(|ui| {
-        if let Some(l) = running {
-            running_pill(ui, th, now - l.start, ui.available_width() - 36.0);
-        } else if !r.path.is_empty() && primary_button(ui, th, "▶  Play") {
-            actions.push(Action::Launch(r.path.clone()));
-        }
-        row_menu(ui, r, actions);
-    });
-}
+// ------------------------------------------------------------ game widgets
 
-fn game_card(ui: &mut Ui, th: &Theme, r: &AppRow, live: Option<&LiveSession>, now: i64, actions: &mut Vec<Action>) {
-    let running = live.filter(|l| l.key == r.key);
-    card_with(ui, th, 0.0, |ui| {
-        let w = ui.available_width();
-        let (rect, _) = ui.allocate_exact_size(vec2(w, 150.0), Sense::hover());
-        cover(ui, rect, &r.name, true);
-        let star_rect = Rect::from_min_size(rect.right_top() + vec2(-36.0, 8.0), vec2(28.0, 28.0));
-        let on = r.favorite;
-        let star = RichText::new(if on { "★" } else { "☆" })
-            .size(18.0)
-            .color(if on { Color32::GOLD } else { Color32::WHITE });
-        if ui.put(star_rect, egui::Button::new(star).frame(false)).clicked() {
-            actions.push(Action::Favorite(r.id, !on));
-        }
-        egui::Frame::none().inner_margin(Margin::symmetric(12.0, 10.0)).show(ui, |ui| {
-            ui.add(egui::Label::new(RichText::new(&r.name).strong().size(15.0).color(th.text)).truncate());
-            ui.label(
-                RichText::new(format!("{} · {}", fmt_dur(r.seconds), plural(r.sessions, "session")))
-                    .size(13.0)
-                    .color(th.text),
+/// Poster card. Fixed size, stacked top-to-bottom (the parent wraps it in ui.vertical).
+#[allow(clippy::too_many_arguments)]
+fn game_card(
+    ui: &mut Ui,
+    th: &Theme,
+    r: &AppRow,
+    live_start: Option<i64>,
+    cover: Option<PathBuf>,
+    selected: bool,
+    actions: &mut Vec<Action>,
+) {
+    let border = if selected { th.accent } else { th.border() };
+    egui::Frame::none()
+        .fill(th.card)
+        .rounding(Rounding::same(th.rounding + 2.0))
+        .stroke(Stroke::new(if selected { 2.0_f32 } else { 1.0_f32 }, border))
+        .show(ui, |ui| {
+            ui.set_width(CARD_W);
+            let (rect, resp) = ui.allocate_exact_size(vec2(CARD_W, COVER_H), Sense::click());
+            art(ui, rect, cover, &r.name);
+            let painter = ui.painter_at(rect);
+            // dark band at the bottom for readable text
+            let band = Rect::from_min_max(rect.left_bottom() - vec2(0.0, 84.0), rect.right_bottom());
+            painter.rect_filled(band, Rounding::ZERO, Color32::from_black_alpha(165));
+            if resp.hovered() || selected {
+                painter.rect_stroke(rect, Rounding::same(th.rounding), Stroke::new(2.0_f32, th.accent));
+            }
+            if live_start.is_some() {
+                let a = pulse(ui);
+                let badge = Rect::from_min_size(rect.left_top() + vec2(10.0, 10.0), vec2(78.0, 24.0));
+                painter.rect_filled(badge, Rounding::same(6.0), Color32::from_rgba_unmultiplied(74, 222, 128, (150.0 + 105.0 * a) as u8));
+                painter.text(badge.center(), Align2::CENTER_CENTER, "● LIVE", FontId::proportional(12.0), Color32::BLACK);
+            }
+            painter.text(
+                rect.left_bottom() + vec2(12.0, -60.0),
+                Align2::LEFT_CENTER,
+                truncate(&r.name, 22),
+                FontId::proportional(16.0),
+                Color32::WHITE,
             );
-            ui.label(RichText::new(format!("Last played {}", ago(r.last_ts))).small().color(th.muted));
-            ui.add_space(8.0);
-            footer(ui, th, r, running.as_ref().copied(), now, actions);
+            painter.text(
+                rect.left_bottom() + vec2(12.0, -38.0),
+                Align2::LEFT_CENTER,
+                format!("{} · {}", fmt_dur(r.seconds), plural(r.sessions, "session")),
+                FontId::proportional(12.0),
+                Color32::from_white_alpha(210),
+            );
+            painter.text(
+                rect.left_bottom() + vec2(12.0, -18.0),
+                Align2::LEFT_CENTER,
+                format!("last played {}", ago(r.last_ts)),
+                FontId::proportional(11.0),
+                Color32::from_white_alpha(150),
+            );
+            let star_rect = Rect::from_min_size(rect.right_top() + vec2(-40.0, 8.0), vec2(30.0, 30.0));
+            let on = r.favorite;
+            let star = RichText::new(if on { "★" } else { "☆" }).size(18.0).color(if on { Color32::GOLD } else { Color32::WHITE });
+            if ui.put(star_rect, egui::Button::new(star).frame(false)).clicked() {
+                actions.push(Action::Favorite(r.id, !on));
+            }
+            if resp.clicked() {
+                actions.push(Action::Select(r.id));
+            }
+            // footer under the poster
+            egui::Frame::none().inner_margin(Margin::symmetric(10.0, 8.0)).show(ui, |ui| {
+                ui.set_width(CARD_W - 20.0);
+                ui.horizontal(|ui| {
+                    if let Some(start) = live_start {
+                        running_pill(ui, th, now_ts() - start, CARD_W - 70.0);
+                    } else if !r.path.is_empty() && primary_button(ui, th, "▶  Play") {
+                        actions.push(Action::Launch(r.path.clone()));
+                    }
+                    row_menu(ui, r, actions);
+                });
+            });
         });
-    });
 }
 
-fn game_row(ui: &mut Ui, th: &Theme, r: &AppRow, live: Option<&LiveSession>, now: i64, actions: &mut Vec<Action>) {
-    let running = live.filter(|l| l.key == r.key);
-    card_with(ui, th, 10.0, |ui| {
-        ui.horizontal(|ui| {
-            let (rect, _) = ui.allocate_exact_size(vec2(44.0, 44.0), Sense::hover());
-            cover(ui, rect, &r.name, false);
-            ui.vertical(|ui| {
-                ui.add_sized(
-                    [260.0, 20.0],
-                    egui::Label::new(RichText::new(&r.name).strong().color(th.text)).truncate(),
-                );
-                ui.label(RichText::new(format!("Last played {}", ago(r.last_ts))).small().color(th.muted));
+fn now_playing(ui: &mut Ui, th: &Theme, r: &AppRow, elapsed: i64, cover: Option<PathBuf>) {
+    egui::Frame::none()
+        .fill(mix(th.card, GOOD, 0.14))
+        .rounding(Rounding::same(th.rounding + 4.0))
+        .stroke(Stroke::new(1.5_f32, GOOD))
+        .inner_margin(Margin::same(14.0))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (rect, _) = ui.allocate_exact_size(vec2(56.0, 78.0), Sense::hover());
+                art(ui, rect, cover, &r.name);
+                ui.add_space(14.0);
+                ui.vertical(|ui| {
+                    let a = pulse(ui);
+                    ui.label(
+                        RichText::new("● NOW PLAYING")
+                            .small()
+                            .strong()
+                            .color(Color32::from_rgba_unmultiplied(74, 222, 128, (170.0 + 85.0 * a) as u8)),
+                    );
+                    ui.label(RichText::new(&r.name).size(24.0).strong().color(th.text));
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new(hms(elapsed)).monospace().size(34.0).strong().color(GOOD));
+                });
             });
-            ui.add_space(12.0);
-            stat(ui, th, &fmt_dur(r.seconds), "played");
-            stat(ui, th, &r.sessions.to_string(), "sessions");
-            stat(ui, th, &fmt_dur(r.longest), "longest");
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                row_menu(ui, r, actions);
-                fav_button(ui, th, r, actions);
-                if let Some(l) = running {
-                    running_pill(ui, th, now - l.start, 150.0);
-                } else if !r.path.is_empty() && primary_button(ui, th, "▶  Play") {
-                    actions.push(Action::Launch(r.path.clone()));
+        });
+}
+
+/// Large panel for the selected game: cover, name, stats, and every action.
+fn hero(
+    ui: &mut Ui,
+    th: &Theme,
+    r: &AppRow,
+    live_start: Option<i64>,
+    cover: Option<PathBuf>,
+    rename_buf: &mut String,
+    actions: &mut Vec<Action>,
+) {
+    egui::Frame::none()
+        .fill(th.card)
+        .rounding(Rounding::same(th.rounding + 4.0))
+        .stroke(Stroke::new(1.0_f32, th.accent))
+        .inner_margin(Margin::same(18.0))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (rect, _) = ui.allocate_exact_size(vec2(170.0, 250.0), Sense::hover());
+                art(ui, rect, cover, &r.name);
+                ui.add_space(22.0);
+                ui.vertical(|ui| {
+                    let tag = if live_start.is_some() { "● PLAYING NOW" } else { "SELECTED GAME" };
+                    ui.label(RichText::new(tag).small().strong().color(if live_start.is_some() { GOOD } else { th.accent }));
+                    ui.label(RichText::new(&r.name).size(32.0).strong().color(th.text));
+                    if let Some(start) = live_start {
+                        ui.label(RichText::new(format!("this session  {}", hms(now_ts() - start))).monospace().size(18.0).color(GOOD));
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        pill(ui, th, &format!("{} total", fmt_dur(r.seconds)), th.text);
+                        pill(ui, th, &plural(r.sessions, "session"), th.text);
+                        pill(ui, th, &format!("longest {}", fmt_dur(r.longest)), th.text);
+                        pill(ui, th, &format!("last played {}", ago(r.last_ts)), th.text);
+                    });
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut *rename_buf).desired_width(260.0).hint_text("Custom name"));
+                        if ui.button("Save name").clicked() {
+                            actions.push(Action::SaveName(r.id, rename_buf.clone()));
+                        }
+                    });
+                    ui.add_space(10.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if !r.path.is_empty() && primary_button(ui, th, "▶  Play") {
+                            actions.push(Action::Launch(r.path.clone()));
+                        }
+                        if ui.button("Set cover…").clicked() {
+                            actions.push(Action::PickCover(r.id));
+                        }
+                        if ui.button("Find cover online").clicked() {
+                            actions.push(Action::FindCover(r.id, r.name.clone()));
+                        }
+                        if ui.button("Remove cover").clicked() {
+                            actions.push(Action::RemoveCover(r.id));
+                        }
+                        let fav = if r.favorite { "★ Favourite" } else { "☆ Favourite" };
+                        if ui.button(fav).clicked() {
+                            actions.push(Action::Favorite(r.id, !r.favorite));
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Move to Apps").clicked() {
+                            actions.push(Action::SetCategory(r.id, "app".to_string()));
+                        }
+                        if ui.button("Stop tracking").clicked() {
+                            actions.push(Action::Ignore(r.id));
+                        }
+                        if ui.add(egui::Button::new(RichText::new("Delete history").color(WARN))).clicked() {
+                            actions.push(Action::AskDelete(r.id));
+                        }
+                    });
+                    ui.add_space(6.0);
+                    let path_text = if r.path.is_empty() { "Path unknown - add it with Browse for game…" } else { r.path.as_str() };
+                    ui.label(RichText::new(path_text).small().color(th.muted));
+                });
+            });
+        });
+}
+
+fn game_row(ui: &mut Ui, th: &Theme, r: &AppRow, live_start: Option<i64>, cover: Option<PathBuf>, selected: bool, actions: &mut Vec<Action>) {
+    let frame = if selected { th.accent } else { th.border() };
+    egui::Frame::none()
+        .fill(th.card)
+        .rounding(Rounding::same(th.rounding))
+        .stroke(Stroke::new(1.0_f32, frame))
+        .inner_margin(Margin::same(8.0))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (rect, resp) = ui.allocate_exact_size(vec2(44.0, 60.0), Sense::click());
+                art(ui, rect, cover, &r.name);
+                if resp.clicked() {
+                    actions.push(Action::Select(r.id));
                 }
+                ui.add_space(8.0);
+                ui.vertical(|ui| {
+                    ui.add_sized([250.0, 20.0], egui::Label::new(RichText::new(&r.name).strong().color(th.text)).truncate());
+                    ui.label(RichText::new(format!("last played {}", ago(r.last_ts))).small().color(th.muted));
+                });
+                ui.add_space(8.0);
+                stat(ui, th, &fmt_dur(r.seconds), "played");
+                stat(ui, th, &r.sessions.to_string(), "sessions");
+                stat(ui, th, &fmt_dur(r.longest), "longest");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    row_menu(ui, r, actions);
+                    let on = r.favorite;
+                    if ui.add(egui::Button::new(RichText::new(if on { "★" } else { "☆" }).size(16.0).color(if on { Color32::GOLD } else { th.muted })).frame(false)).clicked() {
+                        actions.push(Action::Favorite(r.id, !on));
+                    }
+                    if let Some(start) = live_start {
+                        running_pill(ui, th, now_ts() - start, 150.0);
+                    } else if !r.path.is_empty() && primary_button(ui, th, "▶  Play") {
+                        actions.push(Action::Launch(r.path.clone()));
+                    }
+                });
             });
         });
-    });
 }
 
-fn app_row(ui: &mut Ui, th: &Theme, r: &AppRow, max: i64, actions: &mut Vec<Action>) {
+fn app_row(ui: &mut Ui, th: &Theme, r: &AppRow, max: i64, icon: Option<PathBuf>, actions: &mut Vec<Action>) {
     card_with(ui, th, 10.0, |ui| {
         ui.horizontal(|ui| {
-            let (dot, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
-            ui.painter().circle_filled(dot.center(), 5.0, th.app);
-            ui.add_sized(
+            let (rect, _) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
+            match icon {
+                Some(p) => {
+                    ui.put(rect, egui::Image::from_uri(media::uri(&p)).fit_to_exact_size(vec2(28.0, 28.0)));
+                }
+                None => {
+                    ui.painter().circle_filled(rect.center(), 6.0, th.app);
+                }
+            }
+            let name = ui.add_sized(
                 [230.0, 22.0],
-                egui::Label::new(RichText::new(&r.name).strong().color(th.text)).truncate(),
-            )
-            .on_hover_text(if r.path.is_empty() { r.exe.clone() } else { r.path.clone() });
-            let w = (ui.available_width() - 360.0).max(60.0);
+                egui::Label::new(RichText::new(&r.name).strong().color(th.text)).truncate().sense(Sense::click()),
+            );
+            let name = name.on_hover_text(if r.path.is_empty() { r.exe.clone() } else { r.path.clone() });
+            if name.double_clicked() {
+                actions.push(Action::Rename(r.id, r.name.clone()));
+            }
+            let w = (ui.available_width() - 400.0).max(60.0);
             bar(ui, th, r.seconds as f32 / max.max(1) as f32, th.app, w, 12.0);
             ui.add_sized([84.0, 22.0], egui::Label::new(RichText::new(fmt_dur(r.seconds)).color(th.text)));
             ui.add_sized([110.0, 22.0], egui::Label::new(RichText::new(ago(r.last_ts)).small().color(th.muted)));
@@ -340,12 +552,87 @@ fn app_row(ui: &mut Ui, th: &Theme, r: &AppRow, max: i64, actions: &mut Vec<Acti
             if cat != r.category {
                 actions.push(Action::SetCategory(r.id, cat));
             }
+            if ui.small_button("✎").on_hover_text("Rename").clicked() {
+                actions.push(Action::Rename(r.id, r.name.clone()));
+            }
             row_menu(ui, r, actions);
         });
     });
 }
 
+// ------------------------------------------------------------ background jobs
+
+fn spawn_job(lib: &mut LibState, ctx: &egui::Context, kind: &'static str, id: i64, work: impl FnOnce() -> Result<String, String> + Send + 'static) {
+    let key = format!("{kind}:{id}");
+    if !lib.busy.insert(key.clone()) {
+        return;
+    }
+    let done = lib.done.clone();
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let res = work();
+        if let Ok(mut d) = done.lock() {
+            d.push(Done { key, kind, id, res });
+        }
+        ctx.request_repaint();
+    });
+}
+
 impl App {
+    fn process_jobs(&mut self, ctx: &egui::Context) {
+        let finished: Vec<Done> = match self.lib.done.lock() {
+            Ok(mut d) => std::mem::take(&mut *d),
+            Err(_) => Vec::new(),
+        };
+        for d in finished {
+            self.lib.busy.remove(&d.key);
+            match (d.kind, d.res) {
+                ("icon", Err(_)) => {
+                    self.lib.failed_icons.insert(d.id);
+                }
+                ("icon", Ok(_)) => ctx.forget_all_images(),
+                ("steam", Ok(name)) => {
+                    ctx.forget_all_images();
+                    self.toast(format!("Cover set from Steam: {name}"));
+                }
+                ("steam", Err(e)) => self.toast(format!("No cover found: {e}")),
+                _ => {}
+            }
+        }
+    }
+
+    /// Extracts a program's icon once, in the background (at most 3 at a time).
+    fn ensure_icon(&mut self, ctx: &egui::Context, r: &AppRow) {
+        if r.path.is_empty() || self.lib.failed_icons.contains(&r.id) {
+            return;
+        }
+        let out = media::icon_path(&self.data_dir, r.id);
+        if out.exists() || self.lib.busy.contains(&format!("icon:{}", r.id)) {
+            return;
+        }
+        if self.lib.busy.iter().filter(|k| k.starts_with("icon:")).count() >= 3 {
+            return;
+        }
+        let exe = PathBuf::from(&r.path);
+        spawn_job(&mut self.lib, ctx, "icon", r.id, move || media::extract_icon(&exe, &out));
+    }
+
+    fn pick_cover(&mut self, ctx: &egui::Context, id: i64) {
+        if let Some(p) = rfd::FileDialog::new()
+            .set_title("Choose a cover image")
+            .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp"])
+            .pick_file()
+        {
+            match media::import_cover(&p, &self.data_dir, id) {
+                Ok(_) => {
+                    ctx.forget_all_images();
+                    self.toast("Cover updated");
+                }
+                Err(e) => self.toast(e),
+            }
+        }
+    }
+
     pub(crate) fn browse(&mut self, category: &str) {
         let title = if category == "game" { "Select game program(s) (.exe)" } else { "Select program(s) (.exe)" };
         if let Some(files) = rfd::FileDialog::new().set_title(title).add_filter("Programs (.exe)", &["exe"]).pick_files() {
@@ -394,23 +681,42 @@ impl App {
         self.refresh();
     }
 
-    pub(crate) fn apply_actions(&mut self, actions: Vec<Action>) {
+    pub(crate) fn apply_actions(&mut self, ctx: &egui::Context, actions: Vec<Action>) {
         if actions.is_empty() {
             return;
         }
         for a in actions {
             match a {
+                Action::Select(id) => {
+                    if self.lib.selected == Some(id) {
+                        self.lib.selected = None;
+                    } else {
+                        self.lib.selected = Some(id);
+                        self.lib.rename_buf = self.rows.iter().find(|r| r.id == id).map(|r| r.name.clone()).unwrap_or_default();
+                    }
+                }
                 Action::SetCategory(id, c) => {
                     let _ = self.db.set_category(id, &c);
                 }
+                Action::AskDelete(id) => self.lib.confirm_delete = Some(id),
                 Action::Delete(id) => {
                     let _ = self.db.delete_app(id);
+                    if self.lib.selected == Some(id) {
+                        self.lib.selected = None;
+                    }
                 }
                 Action::Ignore(id) => {
                     let _ = self.db.set_ignored(id, true);
                     self.toast("Stopped tracking. Undo it in Settings > Not tracked.");
                 }
                 Action::Rename(id, name) => self.renaming = Some((id, name)),
+                Action::SaveName(id, name) => {
+                    let n = name.trim().to_string();
+                    if !n.is_empty() {
+                        let _ = self.db.rename_app(id, &n);
+                        self.toast("Name saved");
+                    }
+                }
                 Action::Favorite(id, on) => {
                     let _ = self.db.set_favorite(id, on);
                 }
@@ -418,53 +724,82 @@ impl App {
                     Ok(_) => self.toast("Starting…"),
                     Err(e) => self.toast(format!("Could not start it: {e}")),
                 },
+                Action::PickCover(id) => self.pick_cover(ctx, id),
+                Action::RemoveCover(id) => {
+                    media::remove_cover(&self.data_dir, id);
+                    ctx.forget_all_images();
+                    self.toast("Cover removed");
+                }
+                Action::FindCover(id, name) => {
+                    let out = media::media_dir(&self.data_dir).join(format!("cover_{id}.jpg"));
+                    let dd = self.data_dir.clone();
+                    spawn_job(&mut self.lib, ctx, "steam", id, move || {
+                        media::remove_cover(&dd, id);
+                        media::fetch_steam_cover(&name, &out)
+                    });
+                    self.toast("Searching the Steam store for a cover…");
+                }
             }
         }
         self.refresh();
     }
 
     pub(crate) fn page_games(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        self.process_jobs(&ctx);
         let th = self.theme.clone();
         let now = now_ts();
         let live: Option<LiveSession> = self.live.clone();
         let running_key: Option<String> = live.as_ref().map(|l| l.key.clone());
+        let data_dir = self.data_dir.clone();
 
         let all: Vec<AppRow> = self.rows.iter().filter(|r| r.category == "game").cloned().collect();
+        let covers: HashMap<i64, PathBuf> = all
+            .iter()
+            .filter_map(|r| media::cover_path(&data_dir, r.id).map(|p| (r.id, p)))
+            .collect();
+        for r in &all {
+            self.ensure_icon(&ctx, r);
+        }
         let played: i64 = all.iter().map(|r| r.seconds).sum();
         let sessions: i64 = all.iter().map(|r| r.sessions).sum();
-        let running_name = running_key
-            .as_ref()
-            .and_then(|k| all.iter().find(|r| &r.key == k))
-            .map(|r| r.name.clone());
+        let mut actions: Vec<Action> = Vec::new();
+
+        // Now-playing banner
+        let running_row = running_key.as_ref().and_then(|k| all.iter().find(|r| &r.key == k)).cloned();
+        if let (Some(r), Some(l)) = (running_row.as_ref(), live.as_ref()) {
+            now_playing(ui, &th, r, now - l.start, covers.get(&r.id).cloned());
+            ui.add_space(12.0);
+            ctx.request_repaint_after(Duration::from_millis(150));
+        }
 
         ui.horizontal_wrapped(|ui| {
             pill(ui, &th, &format!("{} games", all.len()), th.text);
             pill(ui, &th, &format!("{} played", fmt_dur(played)), th.text);
             pill(ui, &th, &format!("{} sessions", sessions), th.text);
-            if let Some(n) = &running_name {
-                pill(ui, &th, &format!("● Playing {n}"), GOOD);
-            }
         });
-        ui.add_space(10.0);
+        ui.add_space(12.0);
 
-        let mut actions: Vec<Action> = Vec::new();
+        // Hero panel for the selected game
+        let selected = self.lib.selected.and_then(|id| all.iter().find(|r| r.id == id)).cloned();
+        if let Some(r) = &selected {
+            let ls = live.as_ref().filter(|l| l.key == r.key).map(|l| l.start);
+            hero(ui, &th, r, ls, covers.get(&r.id).cloned(), &mut self.lib.rename_buf, &mut actions);
+            ui.add_space(12.0);
+        }
+
+        // Toolbar
         card(ui, &th, |ui| {
             ui.horizontal_wrapped(|ui| {
                 if primary_button(ui, &th, "＋  Browse for game…") {
                     self.browse("game");
                 }
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.lib.search)
-                        .hint_text("Search games")
-                        .desired_width(220.0),
-                );
+                ui.add(egui::TextEdit::singleline(&mut self.lib.search).hint_text("Search games").desired_width(220.0));
             });
             ui.label(
-                RichText::new(
-                    "Drag & drop .exe files onto the window. Steam, Epic, GOG, EA, Xbox, Riot, Rockstar and Unreal games are detected automatically.",
-                )
-                .small()
-                .color(th.muted),
+                RichText::new("Drag & drop .exe files onto the window. Steam, Epic, GOG, EA, Xbox, Riot, Rockstar and Unreal games are detected automatically. Click any poster to open it.")
+                    .small()
+                    .color(th.muted),
             );
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
@@ -508,8 +843,9 @@ impl App {
                 });
             });
         });
-        ui.add_space(10.0);
+        ui.add_space(14.0);
 
+        // Filter and sort
         let q = self.lib.search.to_lowercase();
         let mut list: Vec<AppRow> = all
             .iter()
@@ -546,29 +882,60 @@ impl App {
                 ui.add_space(18.0);
             });
         } else if self.lib.view == LibView::Grid {
-            let cw = 220.0;
-            let gap = 14.0;
-            let cols = (((ui.available_width() + gap) / (cw + gap)).floor() as usize).max(1);
+            let cols = (((ui.available_width() + GAP) / (CARD_W + GAP)).floor() as usize).max(1);
             for chunk in list.chunks(cols) {
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = GAP;
                     for r in chunk {
-                        ui.allocate_ui(vec2(cw, 290.0), |ui| {
-                            game_card(ui, &th, r, live.as_ref(), now, &mut actions);
+                        let ls = live.as_ref().filter(|l| l.key == r.key).map(|l| l.start);
+                        let sel = self.lib.selected == Some(r.id);
+                        let cover = covers.get(&r.id).cloned();
+                        ui.vertical(|ui| {
+                            game_card(ui, &th, r, ls, cover, sel, &mut actions);
                         });
                     }
                 });
-                ui.add_space(gap);
+                ui.add_space(GAP);
             }
         } else {
             for r in &list {
-                game_row(ui, &th, r, live.as_ref(), now, &mut actions);
+                let ls = live.as_ref().filter(|l| l.key == r.key).map(|l| l.start);
+                let sel = self.lib.selected == Some(r.id);
+                game_row(ui, &th, r, ls, covers.get(&r.id).cloned(), sel, &mut actions);
                 ui.add_space(6.0);
             }
         }
-        self.apply_actions(actions);
+
+        // Delete confirmation
+        if let Some(id) = self.lib.confirm_delete {
+            let name = self.rows.iter().find(|r| r.id == id).map(|r| r.name.clone()).unwrap_or_default();
+            let mut close = false;
+            egui::Window::new("Delete history?")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(&ctx, |ui| {
+                    ui.label(format!("This removes {name} with all its sessions and time. This cannot be undone."));
+                    ui.horizontal(|ui| {
+                        if ui.add(egui::Button::new(RichText::new("Yes, delete").color(Color32::WHITE)).fill(WARN)).clicked() {
+                            actions.push(Action::Delete(id));
+                            close = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            if close {
+                self.lib.confirm_delete = None;
+            }
+        }
+        self.apply_actions(&ctx, actions);
     }
 
     pub(crate) fn page_apps(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        self.process_jobs(&ctx);
         let th = self.theme.clone();
         let show_system = self.lib.show_system;
         let mut apps: Vec<AppRow> = self
@@ -579,6 +946,16 @@ impl App {
             .collect();
         let total: i64 = apps.iter().map(|r| r.seconds).sum();
         let suggested: Vec<i64> = apps.iter().filter(|r| r.suggested).map(|r| r.id).collect();
+        for r in &apps {
+            self.ensure_icon(&ctx, r);
+        }
+        let icons: HashMap<i64, PathBuf> = apps
+            .iter()
+            .filter_map(|r| {
+                let p = media::icon_path(&self.data_dir, r.id);
+                p.exists().then_some((r.id, p))
+            })
+            .collect();
 
         let q = self.lib.search.to_lowercase();
         apps.retain(|r| q.is_empty() || r.name.to_lowercase().contains(&q));
@@ -593,7 +970,7 @@ impl App {
             pill(ui, &th, &format!("{} programs", apps.len()), th.text);
             pill(ui, &th, &format!("{} used in range", fmt_dur(total)), th.text);
             if !suggested.is_empty() {
-                pill(ui, &th, &format!("{} may be games", suggested.len()), WARN_COLOR);
+                pill(ui, &th, &format!("{} may be games", suggested.len()), WARN);
             }
         });
         ui.add_space(10.0);
@@ -604,26 +981,19 @@ impl App {
                 if primary_button(ui, &th, "＋  Browse for program…") {
                     self.browse("app");
                 }
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.lib.search)
-                        .hint_text("Search programs")
-                        .desired_width(200.0),
-                );
+                ui.add(egui::TextEdit::singleline(&mut self.lib.search).hint_text("Search programs").desired_width(200.0));
                 ui.checkbox(&mut self.lib.show_system, "Show Windows system programs");
                 ui.checkbox(&mut self.lib.app_sort_name, "Sort by name");
             });
             ui.label(
-                RichText::new("Programs are tracked while they are in the foreground. Windows shell processes (Explorer, Search, Start menu) are hidden.")
+                RichText::new("Each program shows its own icon. Double-click a name (or press ✎) to rename it.")
                     .small()
                     .color(th.muted),
             );
             if !suggested.is_empty() {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!("{} program(s) ran fullscreen. They may be games.", suggested.len()))
-                            .color(WARN_COLOR),
-                    );
+                    ui.label(RichText::new(format!("{} program(s) ran fullscreen. They may be games.", suggested.len())).color(WARN));
                     if ui.button("Move them to Games").clicked() {
                         for id in &suggested {
                             actions.push(Action::SetCategory(*id, "game".to_string()));
@@ -645,11 +1015,9 @@ impl App {
             });
         }
         for r in &apps {
-            app_row(ui, &th, r, max, &mut actions);
+            app_row(ui, &th, r, max, icons.get(&r.id).cloned(), &mut actions);
             ui.add_space(6.0);
         }
-        self.apply_actions(actions);
+        self.apply_actions(&ctx, actions);
     }
 }
-
-const WARN_COLOR: Color32 = Color32::from_rgb(239, 68, 68);

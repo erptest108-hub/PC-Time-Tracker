@@ -1,4 +1,4 @@
-# PC Time Tracker 1.1
+# PC Time Tracker 1.2
 
 A fast, private Windows app that tracks how long you use each program and game. Rust + egui + SQLite.
 Everything stays on your PC: no account, no network, no telemetry.
@@ -40,7 +40,8 @@ is lost). Back up first if you want a safety copy: Settings > Back up database.
   launcher for those if it complains.
 - UWP apps (Settings, Calculator, Store) appear under ApplicationFrameHost and are not split out.
 - Only `.exe` files can be added, not `.lnk` shortcuts.
-- Cover art is generated locally (no internet lookups). Custom cover images are a planned feature.
+- Covers: your own picture, or "Find cover online" (Steam store lookup, only when you click it). Without a cover, each game gets a generated poster.
+- Program icons are read from each .exe. Overlay mode is the next milestone (see docs/MASTER_PROMPT.md, roadmap).
 - The first time a brand-new program is seen, its name is looked up with PowerShell (about 1 s).
 
 ## Git workflow

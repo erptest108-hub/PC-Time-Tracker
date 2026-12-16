@@ -77,11 +77,13 @@ impl Theme {
             preset("Daylight", 0xf5f6fa, 0xffffff, 0xffffff, 0x1a1d29, 0x6b7280, 0x3b82f6, 0x8b5cf6, 0x10b981),
             preset("Mono", 0x121212, 0x0a0a0a, 0x1c1c1c, 0xeaeaea, 0x888888, 0xffffff, 0xcfcfcf, 0x7a7a7a),
             preset("Gold", 0x0d0c09, 0x080706, 0x1a1812, 0xf6efdc, 0xa99f84, 0xf5c542, 0xf5c542, 0x9ca3af),
+            preset("Neon Arcade", 0x07040f, 0x0b0617, 0x150d2b, 0xf4ecff, 0x9d8fc4, 0x00f5d4, 0xff2e97, 0xfee440),
+            preset("Ember Lobby", 0x0c0705, 0x080403, 0x1d100b, 0xfff1e6, 0xb3917f, 0xff7a00, 0xff3d00, 0xffd60a),
         ]
     }
 
     pub fn default_theme() -> Theme {
-        Self::presets().remove(0)
+        Self::presets().into_iter().find(|t| t.name == "Neon Arcade").unwrap_or_else(|| Self::presets().remove(0))
     }
 
     pub fn is_light(&self) -> bool {
