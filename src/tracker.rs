@@ -190,7 +190,7 @@ fn flush(
     db.begin();
     for ((day, _), u) in usage.drain() {
         if let Ok(id) = db.ensure_app(&u.exe, &u.path) {
-            if u.fullscreen {
+            if u.fullscreen && !crate::detect::is_known_app(&u.exe) {
                 let _ = db.mark_suggested(id);
             }
             let _ = db.add_usage(&day, id, u.secs);

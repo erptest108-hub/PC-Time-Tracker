@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.3.0
+### Added
+- Gamer FX panel (Appearance): Arcade, Hype, Clean and Minimal looks; accent glow, poster width,
+  spacing, animations, time stats on posters, background picture with darkening.
+- Cover sources: SteamGridDB API key (free account) so games outside Steam, such as Wuthering Waves
+  from the Kuro launcher, can get a poster. Steam is tried first.
+- "Name to search for the cover" box on the hero panel, to correct a wrong match.
+- Steam matches that are clearly a different game are refused instead of saved.
+- Three more gamer themes: Valorant Red, Cyber Mint, Synthwave.
+- "Refresh names from Windows" on the Apps page (names you typed are never changed).
+### Fixed
+- Poster cards: Play and the menu now sit in a footer under the poster instead of over the artwork.
+- The tracker no longer tracks itself (including downloaded copies named "pc-time-tracker (4).exe").
+- Build folders named "target", "release", "debug", "out", "dist", "app" are no longer used as program names.
+- Browsers, chat and media apps (Chrome, Brave, Discord, Spotify, etc.) are not flagged as possible games.
+- Symbols that rendered as boxes (⋮, ＋, ▦, ☰) replaced with text or drawn shapes.
+
 ## 1.2.0
 ### Added
 - Gamer shelf: portrait poster cards with a dark info band, LIVE badge with a pulse, hover and selected borders.

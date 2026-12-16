@@ -6,6 +6,7 @@ mod app;
 mod db;
 mod detect;
 mod library;
+mod fx;
 mod media;
 mod system;
 mod theme;

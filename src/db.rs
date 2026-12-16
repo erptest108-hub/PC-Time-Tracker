@@ -223,6 +223,12 @@ impl Db {
         Ok(())
     }
 
+    /// Sets a name found automatically. Ignored for programs the user renamed.
+    pub fn set_auto_name(&self, id: i64, name: &str) -> Result<()> {
+        self.conn.execute("UPDATE apps SET name = ?2 WHERE id = ?1 AND name_locked = 0", params![id, name])?;
+        Ok(())
+    }
+
     pub fn set_favorite(&self, id: i64, on: bool) -> Result<()> {
         self.conn.execute("UPDATE apps SET favorite = ?2 WHERE id = ?1", params![id, on as i64])?;
         Ok(())

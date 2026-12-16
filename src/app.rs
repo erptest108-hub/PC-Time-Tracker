@@ -775,7 +775,7 @@ impl App {
         let _ = self.db.set_setting("theme", &self.theme.serialize());
     }
 
-    fn page_appearance(&mut self, ui: &mut Ui) {
+    pub(crate) fn page_appearance(&mut self, ui: &mut Ui) {
         let th = self.theme.clone();
         let ctx = ui.ctx().clone();
 
@@ -1064,6 +1064,7 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.fx_ready();
         if self.last_refresh.elapsed() >= Duration::from_secs(2) {
             self.refresh();
         }
@@ -1087,9 +1088,10 @@ impl eframe::App for App {
         }
 
         self.sidebar(ctx);
+        crate::fx::paint_background(ctx, &self.lib.fx);
         let th = self.theme.clone();
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(th.bg).inner_margin(Margin::symmetric(24.0, 18.0)))
+            .frame(egui::Frame::none().fill(if self.lib.fx.bg.is_some() { Color32::TRANSPARENT } else { th.bg }).inner_margin(Margin::symmetric(24.0, 18.0)))
             .show(ctx, |ui| {
                 self.header(ui);
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -1099,7 +1101,10 @@ impl eframe::App for App {
                         Tab::Apps => self.page_apps(ui),
                         Tab::History => self.page_history(ui),
                         Tab::Insights => self.page_insights(ui),
-                        Tab::Appearance => self.page_appearance(ui),
+                        Tab::Appearance => {
+                            self.page_appearance(ui);
+                            self.page_fx(ui);
+                        }
                         Tab::Settings => self.page_settings(ui),
                     }
                     ui.add_space(20.0);

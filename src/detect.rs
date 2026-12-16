@@ -50,6 +50,7 @@ const NOT_GAMES: &[&str] = &["\\epic games\\launcher\\", "\\riot client\\", "\\g
 
 /// Folder names that say nothing about the program; skipped when naming.
 const GENERIC_FOLDERS: &[&str] = &[
+    "target", "debug", "release", "out", "dist", "app",
     "binaries", "win64", "win32", "x64", "x86", "bin", "bin64", "client", "content", "shipping",
     "game", "games", "release", "retail", "build", "engine", "saved", "data", "application",
     "program files", "program files (x86)", "programdata", "users", "appdata", "local", "locallow",
@@ -80,7 +81,21 @@ pub fn exe_key(path: &str) -> String {
 }
 
 pub fn is_system_exe(exe: &str) -> bool {
-    SYSTEM_EXES.contains(&exe.to_lowercase().as_str())
+    let e = exe.to_lowercase();
+    // Never track the tracker itself (including downloaded copies named "pc-time-tracker (4).exe").
+    e.starts_with("pc-time-tracker") || e.starts_with("pc_time_tracker") || SYSTEM_EXES.contains(&e.as_str())
+}
+
+/// Browsers, chat, media and everyday tools. Going fullscreen does not make these games.
+const KNOWN_APPS: &[&str] = &[
+    "chrome.exe", "msedge.exe", "brave.exe", "firefox.exe", "opera.exe", "vivaldi.exe",
+    "discord.exe", "spotify.exe", "vlc.exe", "teams.exe", "ms-teams.exe", "zoom.exe", "slack.exe",
+    "code.exe", "notepad.exe", "windowsterminal.exe", "steam.exe", "steamwebhelper.exe",
+    "obs64.exe", "obs.exe",
+];
+
+pub fn is_known_app(exe: &str) -> bool {
+    KNOWN_APPS.contains(&exe.to_lowercase().as_str())
 }
 
 /// True if the install path looks like a game (library, known title, or Unreal shipping build).

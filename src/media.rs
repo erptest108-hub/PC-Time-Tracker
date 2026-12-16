@@ -1,6 +1,6 @@
-//! Pictures for games and apps: custom covers, Steam cover lookup, and program icons.
-//! Network access happens only when the user clicks "Find cover online"
-//! (PowerShell calling the public Steam store search and CDN). Files stay on this PC.
+//! Pictures for games and apps: custom covers, cover lookup (Steam, then SteamGridDB),
+//! and program icons. Network access happens only when the user clicks "Find cover online".
+//! Requests go through PowerShell to public endpoints; nothing else leaves this PC.
 
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -86,23 +86,61 @@ pub fn extract_icon(exe: &Path, out: &Path) -> Result<String, String> {
     if out.exists() { Ok("icon".into()) } else { Err("no icon saved".into()) }
 }
 
-/// Looks the game up on the Steam store and saves its portrait cover. Returns the matched title
-/// so the user can check it.
-pub fn fetch_steam_cover(name: &str, out: &Path) -> Result<String, String> {
+/// Steam store search. Refuses a match whose title is clearly a different game.
+fn fetch_steam_cover(term: &str, out: &Path) -> Result<String, String> {
     let script = format!(
         "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
          $term = [uri]::EscapeDataString('{t}'); \
          $r = Invoke-RestMethod -UseBasicParsing -Uri ('https://store.steampowered.com/api/storesearch/?term=' + $term + '&l=english&cc=US'); \
-         if (-not $r.items -or $r.items.Count -eq 0) {{ throw 'no Steam match for this name' }}; \
+         if (-not $r.items -or $r.items.Count -eq 0) {{ throw 'not on Steam' }}; \
          $it = $r.items[0]; \
+         $want = ('{t}' -replace '[^A-Za-z0-9]', '').ToLower(); \
+         $got = ($it.name -replace '[^A-Za-z0-9]', '').ToLower(); \
+         if ($got -ne $want -and -not $got.Contains($want) -and -not $want.Contains($got)) {{ throw ('closest Steam match is ' + $it.name) }}; \
          try {{ Invoke-WebRequest -UseBasicParsing -Uri ('https://cdn.akamai.steamstatic.com/steam/apps/' + $it.id + '/library_600x900_2x.jpg') -OutFile '{o}' }} \
          catch {{ Invoke-WebRequest -UseBasicParsing -Uri ('https://cdn.akamai.steamstatic.com/steam/apps/' + $it.id + '/header.jpg') -OutFile '{o}' }}; \
          Write-Output $it.name",
-        t = ps_quote(name),
+        t = ps_quote(term),
         o = ps_quote(&out.display().to_string())
     );
-    let matched = run_ps(&script)?;
-    if out.exists() { Ok(matched) } else { Err("download failed".into()) }
+    let name = run_ps(&script)?;
+    if out.exists() { Ok(name) } else { Err("download failed".into()) }
+}
+
+/// SteamGridDB (free account + API key). Covers most games, including non-Steam ones.
+fn steamgriddb_cover(term: &str, key: &str, out: &Path) -> Result<String, String> {
+    let script = format!(
+        "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
+         $h = @{{ Authorization = 'Bearer {k}' }}; \
+         $s = Invoke-RestMethod -UseBasicParsing -Headers $h -Uri ('https://www.steamgriddb.com/api/v2/search/autocomplete/' + [uri]::EscapeDataString('{t}')); \
+         if (-not $s.data -or $s.data.Count -eq 0) {{ throw 'not found on SteamGridDB' }}; \
+         $g = $s.data[0]; \
+         $r = Invoke-RestMethod -UseBasicParsing -Headers $h -Uri ('https://www.steamgriddb.com/api/v2/grids/game/' + $g.id + '?dimensions=600x900&nsfw=false&humor=false'); \
+         if (-not $r.data -or $r.data.Count -eq 0) {{ throw 'SteamGridDB has no portrait art for this game' }}; \
+         Invoke-WebRequest -UseBasicParsing -Uri $r.data[0].url -OutFile '{o}'; \
+         Write-Output $g.name",
+        k = ps_quote(key),
+        t = ps_quote(term),
+        o = ps_quote(&out.display().to_string())
+    );
+    let name = run_ps(&script)?;
+    if out.exists() { Ok(name) } else { Err("download failed".into()) }
+}
+
+/// Steam first; SteamGridDB when a key is set. Returns a label saying where the cover came from.
+pub fn find_cover(term: &str, out: &Path, sgdb_key: &str) -> Result<String, String> {
+    match fetch_steam_cover(term, out) {
+        Ok(name) => Ok(format!("{name} (Steam)")),
+        Err(steam_err) => {
+            let key = sgdb_key.trim();
+            if key.is_empty() {
+                return Err(format!(
+                    "{steam_err}. For games outside Steam, add a free SteamGridDB key in Appearance > Cover sources"
+                ));
+            }
+            steamgriddb_cover(term, key, out).map(|name| format!("{name} (SteamGridDB)"))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -111,7 +149,10 @@ mod tests {
 
     #[test]
     fn picture_addresses_use_forward_slashes() {
-        assert_eq!(uri(Path::new(r"C:\Users\me\AppData\Roaming\PCTimeTracker\media\cover_1.png")), "file://C:/Users/me/AppData/Roaming/PCTimeTracker/media/cover_1.png");
+        assert_eq!(
+            uri(Path::new(r"C:\Users\me\AppData\Roaming\PCTimeTracker\media\cover_1.png")),
+            "file://C:/Users/me/AppData/Roaming/PCTimeTracker/media/cover_1.png"
+        );
     }
 
     #[test]

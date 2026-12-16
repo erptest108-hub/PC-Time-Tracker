@@ -40,7 +40,7 @@ is lost). Back up first if you want a safety copy: Settings > Back up database.
   launcher for those if it complains.
 - UWP apps (Settings, Calculator, Store) appear under ApplicationFrameHost and are not split out.
 - Only `.exe` files can be added, not `.lnk` shortcuts.
-- Covers: your own picture, or "Find cover online" (Steam store lookup, only when you click it). Without a cover, each game gets a generated poster.
+- Covers: your own picture, or "Find cover online" (Steam first, then SteamGridDB if you add a free key; only when you click it). Without a cover, each game gets a generated poster.
 - Program icons are read from each .exe. Overlay mode is the next milestone (see docs/MASTER_PROMPT.md, roadmap).
 - The first time a brand-new program is seen, its name is looked up with PowerShell (about 1 s).
 
