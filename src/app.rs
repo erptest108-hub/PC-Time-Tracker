@@ -92,11 +92,12 @@ pub(crate) enum Tab {
     History,
     Insights,
     Appearance,
+    Overlay,
     Settings,
 }
 
 impl Tab {
-    const ALL: [Tab; 7] = [Tab::Overview, Tab::Games, Tab::Apps, Tab::History, Tab::Insights, Tab::Appearance, Tab::Settings];
+    const ALL: [Tab; 8] = [Tab::Overview, Tab::Games, Tab::Apps, Tab::History, Tab::Insights, Tab::Appearance, Tab::Overlay, Tab::Settings];
 
     fn title(self) -> &'static str {
         match self {
@@ -106,6 +107,7 @@ impl Tab {
             Tab::History => "History",
             Tab::Insights => "Insights",
             Tab::Appearance => "Appearance",
+            Tab::Overlay => "Overlay",
             Tab::Settings => "Settings",
         }
     }
@@ -118,6 +120,7 @@ impl Tab {
             Tab::History => "📅",
             Tab::Insights => "💡",
             Tab::Appearance => "🎨",
+            Tab::Overlay => "🎯",
             Tab::Settings => "⚙",
         }
     }
@@ -1065,6 +1068,7 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.fx_ready();
+        crate::overlay::tick(self, ctx);
         if self.last_refresh.elapsed() >= Duration::from_secs(2) {
             self.refresh();
         }
@@ -1105,6 +1109,7 @@ impl eframe::App for App {
                             self.page_appearance(ui);
                             self.page_fx(ui);
                         }
+                        Tab::Overlay => self.page_overlay(ui),
                         Tab::Settings => self.page_settings(ui),
                     }
                     ui.add_space(20.0);

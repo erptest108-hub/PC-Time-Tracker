@@ -236,7 +236,7 @@ fn check_limits(db: &Db, st: &TrackerState, day: &str, alerted: &mut (String, St
     }
 }
 
-fn popup(title: &str, body: &str) {
+pub(crate) fn popup(title: &str, body: &str) {
     let (t, b) = (HSTRING::from(title), HSTRING::from(body));
     // Own thread: the message box blocks until dismissed and must not stall tracking.
     thread::spawn(move || unsafe {

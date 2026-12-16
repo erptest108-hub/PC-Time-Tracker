@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.4.0
+### Added
+- Overlay: a small always-on-top window, shown or hidden with a global shortcut (Ctrl+Shift+O by default).
+  It works while a game has focus. It shows the running game with a live timer, today's totals,
+  a 7-day strip, the games limit, and Pause and Open buttons. Drag it by its title.
+- Overlay tab: choose the shortcut (five presets, with a warning if another program uses it),
+  the corner, and which pieces to show.
+- Open the overlay automatically when a game starts (off by default, so it never surprises you).
+- Break reminders: after a set number of minutes in one session, a Windows alert sounds and the overlay opens.
+- Settings are saved, so the overlay keeps your choices after a restart.
+
 ## 1.3.0
 ### Added
 - Gamer FX panel (Appearance): Arcade, Hype, Clean and Minimal looks; accent glow, poster width,

@@ -7,6 +7,7 @@ mod db;
 mod detect;
 mod library;
 mod fx;
+mod overlay;
 mod media;
 mod system;
 mod theme;
@@ -70,6 +71,7 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             theme.apply(&cc.egui_ctx);
             egui_extras::install_image_loaders(&cc.egui_ctx);
+            overlay::start(&db, cc.egui_ctx.clone());
             tracker::spawn(db_path, state.clone(), cc.egui_ctx.clone());
             let tray = system::create_tray(state.clone());
             if tray.is_none() && start_hidden {
