@@ -1,8 +1,12 @@
-//! Application shell: state, navigation, overview, history, insights,
-//! appearance and settings. The Games and Apps pages live in library.rs.
+//! Application shell: grouped navigation, live presence card, command palette,
+//! Overview, History heatmap, Insights analytics, Appearance studio, and Settings.
+//! The Games and Apps library views live in library.rs.
 
 use chrono::{Datelike, Duration as CDur, Local, NaiveDate};
-use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, FontId, Layout, Margin, RichText, Rounding, Sense, Stroke, Ui};
+use eframe::egui::{
+    self, pos2, vec2, Align, Align2, Color32, CursorIcon, FontId, Id, Layout, Margin, Rect,
+    RichText, Rounding, Sense, Stroke, Ui,
+};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -12,13 +16,12 @@ use std::time::{Duration, Instant};
 use crate::db::{AppRow, Db, RecentSession, ALL_FROM, ALL_TO};
 use crate::library::{fmt_ts, LibState};
 use crate::system::{self, Tray};
-use crate::theme::{contrast, mix, Theme};
+use crate::theme::{contrast, lighten, mix, wcag_ratio, with_alpha, Density, SurfaceStyle, Theme, ThemeGroup};
 use crate::tracker::{LiveSession, TrackerState};
 use crate::widgets::*;
 
 pub const GOOD: Color32 = Color32::from_rgb(74, 222, 128);
 pub const WARN: Color32 = Color32::from_rgb(239, 68, 68);
-const UP: Color32 = Color32::from_rgb(251, 146, 60);
 
 fn ds(d: NaiveDate) -> String {
     d.format("%Y-%m-%d").to_string()
@@ -31,6 +34,10 @@ fn add_months(d: NaiveDate, n: i32) -> NaiveDate {
 
 fn first_of_month(d: NaiveDate) -> NaiveDate {
     NaiveDate::from_ymd_opt(d.year(), d.month(), 1).unwrap_or(d)
+}
+
+fn fid(th: &Theme, size: f32) -> FontId {
+    FontId::proportional((size * th.font_scale).max(8.5))
 }
 
 // ---------------------------------------------------------------- settings
@@ -97,7 +104,9 @@ pub(crate) enum Tab {
 }
 
 impl Tab {
-    const ALL: [Tab; 8] = [Tab::Overview, Tab::Games, Tab::Apps, Tab::History, Tab::Insights, Tab::Appearance, Tab::Overlay, Tab::Settings];
+    const MAIN: [Tab; 3] = [Tab::Overview, Tab::Games, Tab::Apps];
+    const ANALYTICS: [Tab; 2] = [Tab::History, Tab::Insights];
+    const SYSTEM: [Tab; 3] = [Tab::Appearance, Tab::Overlay, Tab::Settings];
 
     fn title(self) -> &'static str {
         match self {
@@ -112,16 +121,29 @@ impl Tab {
         }
     }
 
-    fn icon(self) -> &'static str {
+    fn subtitle(self) -> &'static str {
         match self {
-            Tab::Overview => "📊",
-            Tab::Games => "🎮",
-            Tab::Apps => "💻",
-            Tab::History => "📅",
-            Tab::Insights => "💡",
-            Tab::Appearance => "🎨",
-            Tab::Overlay => "🎯",
-            Tab::Settings => "⚙",
+            Tab::Overview => "Live activity summary, trends, and daily limits",
+            Tab::Games => "Your game library, playtime cards, and launch controls",
+            Tab::Apps => "Desktop software usage and categorization",
+            Tab::History => "Day-by-day calendar heatmap and session breakdown",
+            Tab::Insights => "Habits, streaks, peak hours, and top programs",
+            Tab::Appearance => "Presets, surface materials, tokens, and visual effects",
+            Tab::Overlay => "In-game HUD style, layout, and positioning",
+            Tab::Settings => "Background tracking, limits, ignored apps, and storage",
+        }
+    }
+
+    fn icon(self) -> Icon {
+        match self {
+            Tab::Overview => Icon::Overview,
+            Tab::Games => Icon::Games,
+            Tab::Apps => Icon::Apps,
+            Tab::History => Icon::History,
+            Tab::Insights => Icon::Insights,
+            Tab::Appearance => Icon::Appearance,
+            Tab::Overlay => Icon::Overlay,
+            Tab::Settings => Icon::Settings,
         }
     }
 
@@ -141,7 +163,14 @@ pub(crate) enum Range {
 }
 
 impl Range {
-    const ALL: [Range; 6] = [Range::Today, Range::Week, Range::Month, Range::Quarter, Range::Year, Range::All];
+    const ITEMS: [(Range, &'static str); 6] = [
+        (Range::Today, "1D"),
+        (Range::Week, "7D"),
+        (Range::Month, "30D"),
+        (Range::Quarter, "90D"),
+        (Range::Year, "1Y"),
+        (Range::All, "All"),
+    ];
 
     fn label(self) -> &'static str {
         match self {
@@ -173,7 +202,6 @@ impl Range {
         }
     }
 
-    /// The period of the same length right before this one (for "vs previous").
     fn prev_bounds(self) -> Option<(String, String)> {
         let n = self.days_back()?;
         let today = Local::now().date_naive();
@@ -205,7 +233,7 @@ pub struct App {
     pub(crate) recent: Vec<RecentSession>,
     pub(crate) live: Option<LiveSession>,
     pub(crate) prev_total: Option<i64>,
-    pub(crate) days: HashMap<String, (i64, i64)>, // every day ever recorded: (games, apps)
+    pub(crate) days: HashMap<String, (i64, i64)>,
     pub(crate) hourly: [i64; 24],
     pub(crate) ignored: Vec<AppRow>,
     pub(crate) lib: LibState,
@@ -230,7 +258,7 @@ impl App {
             theme,
             cfg,
             tray,
-            tab: Tab::Games,
+            tab: Tab::Overview,
             range: Range::Week,
             rows: Vec::new(),
             recent: Vec::new(),
@@ -291,6 +319,15 @@ impl App {
         self.days.get(&ds(d)).copied().unwrap_or((0, 0))
     }
 
+    fn jump_to_row(&mut self, id: i64, is_game: bool) {
+        if is_game {
+            self.tab = Tab::Games;
+            self.select_game(id);
+        } else {
+            self.tab = Tab::Apps;
+        }
+    }
+
     fn handle_drops(&mut self, ctx: &egui::Context) {
         let files = ctx.input(|i| i.raw.dropped_files.clone());
         if files.is_empty() {
@@ -301,160 +338,210 @@ impl App {
         self.add_paths(paths, cat);
     }
 
-    // ------------------------------------------------------------ shell
+    fn open_quick_switcher(ctx: &egui::Context) {
+        let open_id = Id::new("quick_switcher_open");
+        let q_id = Id::new("quick_switcher_query");
+        ctx.data_mut(|d| {
+            d.insert_temp(open_id, true);
+            d.insert_temp(q_id, String::new());
+        });
+    }
+
+    // ------------------------------------------------------------ sidebar & header
 
     fn sidebar(&mut self, ctx: &egui::Context) {
         let th = self.theme.clone();
         let has_backdrop = crate::fx::has_custom_backdrop(&self.lib.fx);
-        let side_fill = if has_backdrop {
-            Color32::from_rgba_unmultiplied(th.side.r(), th.side.g(), th.side.b(), 218)
-        } else {
-            th.side
-        };
+        let side_fill = th.side_fill(has_backdrop);
+        let mut next_tab: Option<Tab> = None;
+
         egui::SidePanel::left("nav")
-            .exact_width(228.0)
+            .exact_width(236.0)
             .resizable(false)
-            .frame(egui::Frame::none().fill(side_fill).inner_margin(Margin::same(14.0)))
+            .frame(egui::Frame::none().fill(side_fill).inner_margin(Margin::symmetric(14.0, 16.0)))
             .show(ctx, |ui| {
+                // Brand mark
                 let time = ui.input(|i| i.time) as f32;
                 ui.horizontal(|ui| {
-                    let (logo_rect, _) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
+                    let (logo_rect, _) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::hover());
                     crate::media::paint_app_logo(
                         ui.painter(),
                         logo_rect.center(),
-                        15.0,
+                        15.5,
                         th.accent,
                         th.game,
                         time,
-                        self.lib.fx.animate,
+                        self.lib.fx.animate && !th.reduce_motion,
                     );
-                    ui.add_space(6.0);
+                    ui.add_space(4.0);
                     ui.vertical(|ui| {
-                        ui.label(RichText::new("PC Time").size(16.0).strong().color(th.text));
-                        ui.label(RichText::new("Tracker").size(12.0).color(th.muted));
+                        ui.label(RichText::new("PC Time").font(fid(&th, 15.5)).strong().color(th.text));
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Tracker").font(fid(&th, 11.5)).color(th.muted));
+                            badge_pill(ui, &th, "PRO", th.accent_alt);
+                        });
                     });
                 });
-                ui.add_space(10.0);
-
-                // Quick Switcher trigger pill (Ctrl+K)
-                if ui
-                    .add_sized(
-                        [ui.available_width(), 30.0],
-                        egui::Button::new(RichText::new("🔍 Quick Jump   Ctrl+K").small().color(th.muted))
-                            .fill(th.cell())
-                            .stroke(Stroke::new(1.0_f32, th.border())),
-                    )
-                    .clicked()
-                {
-                    let quick_open_id = egui::Id::new("quick_switcher_open");
-                    let quick_q_id = egui::Id::new("quick_switcher_query");
-                    ctx.data_mut(|d| {
-                        d.insert_temp(quick_open_id, true);
-                        d.insert_temp(quick_q_id, String::new());
-                    });
-                }
                 ui.add_space(12.0);
 
-                for (idx, tab) in Tab::ALL.iter().enumerate() {
-                    if nav_item(
-                        ui,
-                        &th,
-                        idx,
-                        &format!("{}   {}", tab.icon(), tab.title()),
-                        self.tab == *tab,
-                        self.lib.fx.animate,
-                    ) {
-                        self.tab = *tab;
-                        self.refresh();
+                // Quick Jump pill (Ctrl+K)
+                let (sr, sresp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
+                let sresp = sresp.on_hover_cursor(CursorIcon::PointingHand);
+                let sfill = if sresp.hovered() { th.hover_fill() } else { th.cell() };
+                let sborder = if sresp.hovered() { th.border_strong() } else { th.border() };
+                let sp = ui.painter();
+                sp.rect_filled(sr, Rounding::same(th.control_rounding()), sfill);
+                sp.rect_stroke(sr, Rounding::same(th.control_rounding()), Stroke::new(1.0_f32, sborder));
+                paint_icon(sp, pos2(sr.left() + 14.0, sr.center().y), 13.5, Icon::Search, th.muted, 1.5);
+                sp.text(pos2(sr.left() + 28.0, sr.center().y), Align2::LEFT_CENTER, "Quick Jump...", fid(&th, 12.0), th.muted);
+                let kgal = sp.layout_no_wrap("Ctrl+K".to_string(), fid(&th, 9.5), th.muted);
+                let kr = Rect::from_min_size(pos2(sr.right() - kgal.size().x - 16.0, sr.center().y - 9.0), vec2(kgal.size().x + 10.0, 18.0));
+                sp.rect_filled(kr, Rounding::same(4.0), th.elevated());
+                sp.rect_stroke(kr, Rounding::same(4.0), Stroke::new(1.0_f32, th.border()));
+                sp.galley(kr.center() - kgal.size() * 0.5, kgal, th.muted);
+                if sresp.clicked() {
+                    Self::open_quick_switcher(ctx);
+                }
+                ui.add_space(14.0);
+
+                // Grouped navigation
+                let groups: [(&str, &[Tab]); 3] = [
+                    ("LIBRARY", &Tab::MAIN),
+                    ("ANALYTICS", &Tab::ANALYTICS),
+                    ("WORKSPACE", &Tab::SYSTEM),
+                ];
+                let mut idx = 0usize;
+                ui.spacing_mut().item_spacing.y = 3.0;
+                for (heading, items) in groups {
+                    ui.horizontal(|ui| {
+                        ui.add_space(10.0);
+                        ui.label(RichText::new(heading).font(fid(&th, 10.0)).strong().color(with_alpha(th.muted, 0.78)));
+                    });
+                    ui.add_space(2.0);
+                    for &tab in items {
+                        let count = match tab {
+                            Tab::Games => Some(self.rows.iter().filter(|r| r.category == "game" && r.seconds > 0).count()),
+                            Tab::Apps => Some(self.rows.iter().filter(|r| r.category == "app" && r.seconds > 0).count()),
+                            _ => None,
+                        };
+                        if sidebar_nav_item(ui, &th, idx, tab, self.tab == tab, count) {
+                            next_tab = Some(tab);
+                        }
+                        idx += 1;
                     }
+                    ui.add_space(10.0);
                 }
 
+                // Bottom profile & live presence card
                 ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
                     let paused = self.state.paused.load(Ordering::Relaxed);
                     let live_row = self.live.as_ref().and_then(|l| self.rows.iter().find(|r| r.key == l.key)).cloned();
                     let (g, a) = self.day_total(Local::now().date_naive());
                     let fx = &self.lib.fx;
 
-                    card_with(ui, &th, 10.0, |ui| {
-                        // Discord-style User Profile + Avatar Decoration + Status Dot
+                    card_styled(ui, &th, 11.0, if live_row.is_some() && !paused { Some(th.success()) } else { None }, false, |ui| {
                         ui.horizontal(|ui| {
-                            let (av_rect, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
+                            let (av_rect, _) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
                             let center = av_rect.center();
-                            ui.painter().circle_filled(center, 14.0, mix(th.accent, th.card, 0.35));
+                            ui.painter().circle_filled(center, 15.0, mix(th.accent, th.card, 0.25));
                             match fx.avatar_ring {
                                 crate::fx::AvatarRing::None => {}
-                                crate::fx::AvatarRing::Nitro => {
-                                    ui.painter().circle_stroke(center, 15.5, Stroke::new(2.0_f32, Color32::from_rgb(168, 85, 247)));
-                                }
-                                crate::fx::AvatarRing::Cyber => {
-                                    ui.painter().circle_stroke(center, 15.5, Stroke::new(2.0_f32, Color32::from_rgb(56, 189, 248)));
-                                }
-                                crate::fx::AvatarRing::Gold => {
-                                    ui.painter().circle_stroke(center, 15.5, Stroke::new(2.0_f32, Color32::GOLD));
-                                }
+                                crate::fx::AvatarRing::Nitro => { ui.painter().circle_stroke(center, 16.5, Stroke::new(2.0_f32, Color32::from_rgb(168, 85, 247))); }
+                                crate::fx::AvatarRing::Cyber => { ui.painter().circle_stroke(center, 16.5, Stroke::new(2.0_f32, Color32::from_rgb(56, 189, 248))); }
+                                crate::fx::AvatarRing::Gold => { ui.painter().circle_stroke(center, 16.5, Stroke::new(2.0_f32, Color32::GOLD)); }
                             }
                             ui.painter().text(
                                 center,
                                 Align2::CENTER_CENTER,
                                 crate::library::initials(&fx.profile_name),
-                                FontId::proportional(11.5),
-                                Color32::WHITE,
+                                fid(&th, 11.5),
+                                contrast(mix(th.accent, th.card, 0.25)),
                             );
                             let badge_pos = av_rect.right_bottom() - vec2(5.0, 5.0);
-                            ui.painter().circle_filled(badge_pos, 5.5, th.card);
-                            let status_col = if paused { UP } else { fx.user_status.color() };
-                            ui.painter().circle_filled(badge_pos, 4.0, status_col);
+                            ui.painter().circle_filled(badge_pos, 5.8, th.card);
+                            let status_col = if paused { th.warning() } else { fx.user_status.color() };
+                            ui.painter().circle_filled(badge_pos, 4.2, status_col);
 
                             ui.vertical(|ui| {
-                                ui.add(egui::Label::new(RichText::new(&fx.profile_name).strong().color(th.text)).truncate());
-                                let sub = if paused {
-                                    "Tracking paused".to_string()
+                                ui.add(egui::Label::new(RichText::new(&fx.profile_name).font(fid(&th, 13.0)).strong().color(th.text)).truncate());
+                                let (sub, sub_col) = if paused {
+                                    ("Tracking paused".to_string(), th.warning())
                                 } else if let Some(ref r) = live_row {
-                                    format!("Playing {}", r.name)
+                                    (format!("Active: {}", r.name), th.success())
                                 } else if !fx.custom_status.trim().is_empty() {
-                                    fx.custom_status.clone()
+                                    (fx.custom_status.clone(), th.muted)
                                 } else {
-                                    fx.user_status.label().to_string()
+                                    (fx.user_status.label().to_string(), th.muted)
                                 };
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(sub)
-                                            .small()
-                                            .color(if live_row.is_some() && !paused { GOOD } else { th.muted }),
-                                    )
-                                    .truncate(),
-                                );
+                                ui.add(egui::Label::new(RichText::new(sub).font(fid(&th, 11.0)).color(sub_col)).truncate());
                             });
                         });
 
-                        ui.add_space(4.0);
-                        ui.label(RichText::new(format!("Today: {}", fmt_dur(g + a))).small().color(th.muted));
-                        ui.add_space(4.0);
-                        let label = if paused { "Resume tracking" } else { "Pause tracking" };
-                        if ui.add_sized([ui.available_width(), 26.0], egui::Button::new(label)).clicked() {
-                            self.state.paused.store(!paused, Ordering::Relaxed);
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Today").font(fid(&th, 11.0)).color(th.muted));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(RichText::new(fmt_dur(g + a)).font(fid(&th, 11.5)).strong().color(th.text));
+                            });
+                        });
+                        if self.cfg.total_limit_min > 0 {
+                            let lim = (self.cfg.total_limit_min * 60) as f32;
+                            let frac = ((g + a) as f32 / lim).clamp(0.0, 1.0);
+                            let c0 = if frac >= 1.0 { th.danger() } else { th.accent };
+                            let c1 = if frac >= 1.0 { th.warning() } else { th.accent_alt };
+                            bar_gradient(ui, &th, frac, c0, c1, ui.available_width(), 5.0);
                         }
+                        ui.add_space(6.0);
+                        let lbl = if paused { "Resume" } else { "Pause" };
+                        let ic = if paused { Icon::Play } else { Icon::Pause };
+                        ui.allocate_ui(vec2(ui.available_width(), 28.0), |ui| {
+                            if icon_button(ui, &th, Some(ic), lbl, paused) {
+                                self.state.paused.store(!paused, Ordering::Relaxed);
+                            }
+                        });
                     });
                 });
+
+                // Crisp vertical hairline divider separating sidebar from workspace.
+                let r = ui.max_rect();
+                ui.painter().line_segment(
+                    [pos2(r.right() + 14.0, r.top() - 16.0), pos2(r.right() + 14.0, r.bottom() + 16.0)],
+                    Stroke::new(1.0_f32, with_alpha(th.border(), 0.9)),
+                );
             });
+
+        if let Some(tab) = next_tab {
+            self.tab = tab;
+            self.refresh();
+        }
     }
 
     fn header(&mut self, ui: &mut Ui) {
         let th = self.theme.clone();
         ui.horizontal(|ui| {
-            ui.label(RichText::new(self.tab.title()).size(26.0).strong().color(th.text));
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(self.tab.title()).font(fid(&th, 25.0)).strong().color(th.text));
+                    if self.state.paused.load(Ordering::Relaxed) {
+                        badge_pill(ui, &th, "PAUSED", th.warning());
+                    } else if self.live.is_some() {
+                        live_dot(ui, &th, th.success(), 3.8, true);
+                        badge_pill(ui, &th, "LIVE", th.success());
+                    }
+                });
+                ui.label(RichText::new(self.tab.subtitle()).font(fid(&th, 12.0)).color(th.muted));
+            });
+
             if self.tab.has_range() {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    for r in Range::ALL.iter().rev() {
-                        if chip(ui, &th, r.label(), self.range == *r) {
-                            self.range = *r;
-                            self.refresh();
-                        }
+                    if let Some(r) = segmented_control(ui, &th, "global_range", &Range::ITEMS, self.range) {
+                        self.range = r;
+                        self.refresh();
                     }
                 });
             }
         });
-        ui.add_space(8.0);
+        ui.add_space(th.gap());
     }
 
     // ------------------------------------------------------------ overview
@@ -474,29 +561,34 @@ impl App {
     fn goals_card(&self, ui: &mut Ui, th: &Theme) {
         let (g, a) = self.day_total(Local::now().date_naive());
         let goals = [
-            ("Games today", g, self.cfg.game_limit_min * 60, th.game),
-            ("Screen time today", g + a, self.cfg.total_limit_min * 60, th.accent),
+            ("Games today", g, self.cfg.game_limit_min * 60, th.game, lighten(th.game, 0.2)),
+            ("Screen time today", g + a, self.cfg.total_limit_min * 60, th.accent, th.accent_alt),
         ];
         if goals.iter().all(|x| x.2 == 0) {
             return;
         }
         card(ui, th, |ui| {
-            section_title(ui, th, "Daily limits");
-            for (name, used, limit, color) in goals {
+            section_header(ui, th, "Daily limits", "Soft targets to keep your sessions balanced");
+            ui.add_space(6.0);
+            for (name, used, limit, c0, c1) in goals {
                 if limit == 0 {
                     continue;
                 }
-                let over = used >= limit as i64;
+                let frac = used as f32 / limit as f32;
+                let over = frac >= 1.0;
                 ui.horizontal(|ui| {
-                    ui.add_sized([150.0, 20.0], egui::Label::new(RichText::new(name).color(th.muted)));
-                    let w = (ui.available_width() - 160.0).max(60.0);
-                    bar(ui, th, used as f32 / limit as f32, if over { WARN } else { color }, w, 12.0);
-                    let txt = format!("{} / {}", fmt_dur(used), fmt_dur(limit as i64));
-                    ui.label(RichText::new(txt).color(if over { WARN } else { th.text }));
+                    ui.add_sized([155.0, 20.0], egui::Label::new(RichText::new(name).font(fid(th, 12.5)).color(th.muted)));
+                    let w = (ui.available_width() - 180.0).max(60.0);
+                    let (bc0, bc1) = if over { (th.danger(), th.warning()) } else { (c0, c1) };
+                    bar_gradient(ui, th, frac, bc0, bc1, w, 11.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let txt = format!("{} / {}", fmt_dur(used), fmt_dur(limit as i64));
+                        ui.label(RichText::new(txt).font(fid(th, 12.0)).strong().color(if over { th.danger() } else { th.text }));
+                    });
                 });
             }
         });
-        ui.add_space(10.0);
+        ui.add_space(th.gap());
     }
 
     fn page_overview(&mut self, ui: &mut Ui) {
@@ -505,74 +597,107 @@ impl App {
         let apps: i64 = self.rows.iter().filter(|r| r.category == "app").map(|r| r.seconds).sum();
         let total = games + apps;
 
+        crate::perf::mark("overview: goals");
         self.goals_card(ui, &th);
+
+        crate::perf::mark("overview: series");
+        let series = self.chart_series();
+        let total_spark: Vec<f32> = series.iter().map(|(_, g, a)| (g + a) as f32).collect();
+        let game_spark: Vec<f32> = series.iter().map(|(_, g, _)| *g as f32).collect();
+        let app_spark: Vec<f32> = series.iter().map(|(_, _, a)| *a as f32).collect();
 
         let delta = self.prev_total.filter(|p| *p > 0).map(|p| {
             let pct = (total - p) as f32 / p as f32 * 100.0;
             if pct >= 0.0 {
-                (format!("▲ {:.0}% vs previous period", pct), UP)
+                (format!("+{pct:.0}% vs prev"), th.warning())
             } else {
-                (format!("▼ {:.0}% vs previous period", -pct), GOOD)
+                (format!("{pct:.0}% vs prev"), th.success())
             }
         });
-        ui.columns(3, |c| {
-            stat_card(&mut c[0], &th, "Total screen time", total, th.accent, delta.clone());
-            stat_card(&mut c[1], &th, "Games", games, th.game, Some((pct_of(games, total), th.muted)));
-            stat_card(&mut c[2], &th, "Apps", apps, th.app, Some((pct_of(apps, total), th.muted)));
-        });
-        ui.add_space(10.0);
+        let g_sub = format!("{} of total", fmt_pct(games, total));
+        let a_sub = format!("{} of total", fmt_pct(apps, total));
 
-        let series = self.chart_series();
+        ui.columns(3, |c| {
+            let d = delta.as_ref().map(|(t, col)| (t.as_str(), *col));
+            kpi_card(&mut c[0], &th, "Total Screen Time", &fmt_dur(total), th.accent, Icon::Clock, d, &total_spark);
+            kpi_card(&mut c[1], &th, "Games", &fmt_dur(games), th.game, Icon::Games, Some((&g_sub, th.game)), &game_spark);
+            kpi_card(&mut c[2], &th, "Apps", &fmt_dur(apps), th.app, Icon::Apps, Some((&a_sub, th.app)), &app_spark);
+        });
+        ui.add_space(th.gap());
+
         card(ui, &th, |ui| {
             ui.horizontal(|ui| {
-                section_title(ui, &th, &format!("Last {} days", series.len()));
+                section_header(ui, &th, &format!("Activity — last {} days", series.len()), "");
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     legend_dot(ui, th.app, "Apps".into(), &th);
                     legend_dot(ui, th.game, "Games".into(), &th);
                 });
             });
-            day_chart(ui, &th, &series, 170.0);
+            ui.add_space(4.0);
+            crate::perf::mark("overview: day chart");
+            day_chart(ui, &th, &series, 185.0);
         });
-        ui.add_space(10.0);
+        ui.add_space(th.gap());
 
         let rows = self.rows.clone();
+        let live_key = self.live.as_ref().map(|l| l.key.clone());
+        let mut clicked: Option<(i64, bool)> = None;
         ui.columns(2, |c| {
             card(&mut c[0], &th, |ui| {
-                section_title(ui, &th, &format!("Top activities ({})", self.range.label()));
-                ui.add_space(4.0);
-                activity_list(ui, &th, &rows, 8);
+                section_header(ui, &th, &format!("Top activities ({})", self.range.label()), "Click any row to open it");
+                ui.add_space(6.0);
+                crate::perf::mark("overview: top activities");
+                if let Some(hit) = self.activity_list(ui, &th, &rows, 8, live_key.as_deref()) {
+                    clicked = Some(hit);
+                }
             });
             card(&mut c[1], &th, |ui| {
-                section_title(ui, &th, "Games vs apps");
-                ui.add_space(4.0);
+                section_header(ui, &th, "Games vs apps split", "Proportion of total tracked time");
+                ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    donut(ui, &th, games, apps, 150.0);
+                    crate::perf::mark("overview: donut");
+                    donut(ui, &th, games, apps, 158.0);
+                    ui.add_space(12.0);
                     ui.vertical(|ui| {
+                        ui.add_space(16.0);
                         legend_dot(ui, th.game, format!("Games  {}", fmt_dur(games)), &th);
+                        ui.label(RichText::new(format!("{} share", fmt_pct(games, total))).font(fid(&th, 11.0)).color(th.muted));
+                        ui.add_space(10.0);
                         legend_dot(ui, th.app, format!("Apps  {}", fmt_dur(apps)), &th);
+                        ui.label(RichText::new(format!("{} share", fmt_pct(apps, total))).font(fid(&th, 11.0)).color(th.muted));
                     });
                 });
             });
         });
-        ui.add_space(10.0);
+        ui.add_space(th.gap());
 
         card(ui, &th, |ui| {
-            section_title(ui, &th, "Recent sessions");
-            ui.add_space(4.0);
+            crate::perf::mark("overview: recent");
+            section_header(ui, &th, "Recent sessions", "Latest recorded launches and durations");
+            ui.add_space(6.0);
             if self.recent.is_empty() {
-                ui.label(RichText::new("No sessions yet. Open a game or app and they will appear here.").color(th.muted));
-            }
-            for s in &self.recent {
-                ui.horizontal(|ui| {
-                    let color = if s.category == "game" { th.game } else { th.app };
-                    let (dot, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
-                    ui.painter().circle_filled(dot.center(), 4.5, color);
-                    ui.add_sized([240.0, 20.0], egui::Label::new(RichText::new(&s.name).color(th.text)).truncate());
-                    ui.add_sized([150.0, 20.0], egui::Label::new(RichText::new(fmt_ts(s.start)).color(th.muted)));
-                    ui.label(RichText::new(fmt_dur((s.end - s.start).max(0))).color(th.text));
-                });
+                empty_state(ui, &th, Icon::Clock, "No sessions recorded yet", "Launch any game or desktop app and it will show up here.");
+            } else {
+                for s in &self.recent {
+                    let is_game = s.category == "game";
+                    let col = if is_game { th.game } else { th.app };
+                    ui.horizontal(|ui| {
+                        let (dot, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+                        ui.painter().circle_filled(dot.center(), 4.0, col);
+                        ui.add_sized([220.0, 22.0], egui::Label::new(RichText::new(&s.name).font(fid(&th, 12.5)).color(th.text)).truncate());
+                        badge_pill(ui, &th, if is_game { "GAME" } else { "APP" }, col);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.add_sized([74.0, 20.0], egui::Label::new(RichText::new(fmt_dur((s.end - s.start).max(0))).font(fid(&th, 12.0)).strong().color(th.text)));
+                            ui.label(RichText::new(fmt_ts(s.start)).font(fid(&th, 11.5)).color(th.muted));
+                        });
+                    });
+                }
             }
         });
+
+        if let Some((id, is_game)) = clicked {
+            self.jump_to_row(id, is_game);
+        }
     }
 
     // ------------------------------------------------------------ history
@@ -582,30 +707,30 @@ impl App {
         let today = Local::now().date_naive();
         let mut goto: Option<NaiveDate> = None;
         let mut pick: Option<NaiveDate> = None;
+        let mut clicked_row: Option<(i64, bool)> = None;
 
         ui.horizontal(|ui| {
-            if ui.button("◀").clicked() {
+            if icon_button(ui, &th, Some(Icon::ChevronLeft), "Prev", false) {
                 goto = Some(add_months(self.cal_month, -1));
             }
-            ui.label(RichText::new(self.cal_month.format("%B %Y").to_string()).size(20.0).strong().color(th.text));
-            if ui.button("▶").clicked() {
+            ui.add_space(4.0);
+            ui.label(RichText::new(self.cal_month.format("%B %Y").to_string()).font(fid(&th, 19.0)).strong().color(th.text));
+            ui.add_space(4.0);
+            if icon_button(ui, &th, Some(Icon::ChevronRight), "Next", false) {
                 goto = Some(add_months(self.cal_month, 1));
             }
-            if ui.button("This month").clicked() {
+            ui.add_space(8.0);
+            if secondary_button(ui, &th, "This month") {
                 pick = Some(today);
             }
-            let first = self.days.keys().min().and_then(|k| NaiveDate::parse_from_str(k, "%Y-%m-%d").ok());
-            if let Some(f) = first {
-                if ui
-                    .button("Jump to first day")
-                    .on_hover_text(format!("Your history starts {}", f.format("%d %b %Y")))
-                    .clicked()
-                {
+            let first_rec = self.days.keys().min().and_then(|k| NaiveDate::parse_from_str(k, "%Y-%m-%d").ok());
+            if let Some(f) = first_rec {
+                if secondary_button(ui, &th, "First recorded day") {
                     pick = Some(f);
                 }
             }
         });
-        ui.add_space(6.0);
+        ui.add_space(th.gap());
 
         let first = self.cal_month;
         let dim = (add_months(first, 1) - first).num_days() as u32;
@@ -619,24 +744,30 @@ impl App {
         let month_total: i64 = month_days.iter().map(|x| x.1).sum();
         let active = month_days.iter().filter(|x| x.1 > 0).count() as i64;
         let max_day = month_days.iter().map(|x| x.1).max().unwrap_or(0);
+        let best_day_lbl = month_days
+            .iter()
+            .max_by_key(|x| x.1)
+            .filter(|x| x.1 > 0)
+            .map(|x| x.0.format("%a %d %b").to_string());
+        let act_lbl = format!("{active} active day(s)");
+        let spark: Vec<f32> = month_days.iter().map(|x| x.1 as f32).collect();
+
         ui.columns(3, |c| {
-            stat_card(&mut c[0], &th, "Month total", month_total, th.accent, None);
-            stat_card(
+            kpi_card(&mut c[0], &th, "Month Total", &fmt_dur(month_total), th.accent, Icon::History, None, &spark);
+            kpi_card(
                 &mut c[1],
                 &th,
-                "Average per active day",
-                if active > 0 { month_total / active } else { 0 },
+                "Active-Day Average",
+                &fmt_dur(if active > 0 { month_total / active } else { 0 }),
                 th.app,
-                Some((format!("{active} active day(s)"), th.muted)),
+                Icon::Clock,
+                Some((&act_lbl, th.muted)),
+                &[],
             );
-            let best = month_days
-                .iter()
-                .max_by_key(|x| x.1)
-                .filter(|x| x.1 > 0)
-                .map(|x| (format!("Busiest: {}", x.0.format("%a %d %b")), th.muted));
-            stat_card(&mut c[2], &th, "Busiest day", max_day, th.game, best);
+            let bd = best_day_lbl.as_deref().map(|s| (s, th.game));
+            kpi_card(&mut c[2], &th, "Busiest Day", &fmt_dur(max_day), th.game, Icon::Flame, bd, &[]);
         });
-        ui.add_space(10.0);
+        ui.add_space(th.gap());
 
         ui.columns(2, |c| {
             card(&mut c[0], &th, |ui| {
@@ -656,7 +787,7 @@ impl App {
                 ui.spacing_mut().item_spacing = vec2(gap, gap);
                 ui.horizontal(|ui| {
                     for n in names {
-                        ui.add_sized([cw, 16.0], egui::Label::new(RichText::new(n).small().color(th.muted)));
+                        ui.add_sized([cw, 16.0], egui::Label::new(RichText::new(n).font(fid(&th, 11.0)).color(th.muted)));
                     }
                 });
                 let weeks = (offset + dim as usize + 6) / 7;
@@ -672,22 +803,25 @@ impl App {
                             let (g, a) = self.day_total(d);
                             let tot = g + a;
                             let (rect, resp) = ui.allocate_exact_size(vec2(cw, ch), Sense::click());
-                            let frac = if max_day > 0 { tot as f32 / max_day as f32 } else { 0.0 };
-                            let fill = if tot > 0 { mix(th.cell(), th.accent, 0.25 + 0.65 * frac.sqrt()) } else { th.cell() };
+                            let frac = if max_day > 0 { (tot as f32 / max_day as f32).sqrt() } else { 0.0 };
+                            let fill = th.heat_color(frac);
+                            let r = Rounding::same((th.rounding * 0.7).max(4.0));
                             let p = ui.painter();
-                            p.rect_filled(rect, Rounding::same(th.rounding * 0.7), fill);
+                            p.rect_filled(rect, r, fill);
                             if d == self.selected {
-                                p.rect_stroke(rect, Rounding::same(th.rounding * 0.7), Stroke::new(2.0_f32, th.text));
+                                p.rect_stroke(rect, r, Stroke::new(2.0_f32, th.text));
                             } else if d == today {
-                                p.rect_stroke(rect, Rounding::same(th.rounding * 0.7), Stroke::new(1.5_f32, th.accent));
+                                p.rect_stroke(rect, r, Stroke::new(1.5_f32, th.accent));
+                            } else if resp.hovered() {
+                                p.rect_stroke(rect, r, Stroke::new(1.2_f32, th.border_strong()));
                             }
                             let ink = if tot > 0 { contrast(fill) } else { th.text };
-                            p.text(rect.left_top() + vec2(7.0, 5.0), Align2::LEFT_TOP, d.day().to_string(), FontId::proportional(13.0), ink);
+                            p.text(rect.left_top() + vec2(7.0, 5.0), Align2::LEFT_TOP, d.day().to_string(), fid(&th, 12.0), ink);
                             if tot > 0 {
-                                p.text(rect.center_bottom() - vec2(0.0, 5.0), Align2::CENTER_BOTTOM, fmt_hm(tot), FontId::proportional(11.0), ink);
+                                p.text(rect.center_bottom() - vec2(0.0, 5.0), Align2::CENTER_BOTTOM, fmt_hm(tot), fid(&th, 10.5), ink);
                             }
-                            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!(
-                                "{}\nTotal {}  •  Games {}  •  Apps {}",
+                            let resp = resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(format!(
+                                "{}\nTotal {}  |  Games {}  |  Apps {}",
                                 d.format("%A, %d %B %Y"),
                                 fmt_dur(tot),
                                 fmt_dur(g),
@@ -703,26 +837,38 @@ impl App {
 
             card(&mut c[1], &th, |ui| {
                 let (g, a) = self.day_total(self.selected);
-                ui.label(RichText::new(self.selected.format("%A, %d %B %Y").to_string()).size(17.0).strong().color(th.text));
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(fmt_dur(g + a)).size(26.0).strong().color(th.accent));
-                    ui.label(RichText::new(format!("Games {}  •  Apps {}", fmt_dur(g), fmt_dur(a))).color(th.muted));
-                });
+                section_header(ui, &th, &self.selected.format("%A, %d %B %Y").to_string(), "Selected day breakdown");
                 ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(fmt_dur(g + a)).font(fid(&th, 26.0)).strong().color(th.accent));
+                    ui.add_space(6.0);
+                    badge_pill(ui, &th, &format!("G {}", fmt_dur(g)), th.game);
+                    badge_pill(ui, &th, &format!("A {}", fmt_dur(a)), th.app);
+                });
+                ui.add_space(8.0);
                 if self.day_rows.is_empty() {
-                    ui.label(RichText::new("No activity recorded on this day.").color(th.muted));
-                } else {
-                    activity_list(ui, &th, &self.day_rows, 30);
+                    empty_state(ui, &th, Icon::History, "Quiet day", "No activity was recorded on this date.");
+                } else if let Some(hit) = self.activity_list(ui, &th, &self.day_rows.clone(), 30, None) {
+                    clicked_row = Some(hit);
                 }
             });
         });
-        ui.add_space(10.0);
+        ui.add_space(th.gap());
 
+        // Past-year contribution heatmap with legend
         card(ui, &th, |ui| {
-            section_title(ui, &th, "Past year at a glance");
-            ui.label(RichText::new("Darker = more screen time. Click any square to open that day.").small().color(th.muted));
-            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                section_header(ui, &th, "Past year at a glance", "Click any square to inspect that day");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new("More").font(fid(&th, 10.5)).color(th.muted));
+                    for step in (0..=4).rev() {
+                        let (sr, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+                        ui.painter().rect_filled(sr, Rounding::same(2.0), th.heat_color(step as f32 / 4.0));
+                    }
+                    ui.label(RichText::new("Less").font(fid(&th, 10.5)).color(th.muted));
+                });
+            });
+            ui.add_space(8.0);
             let idx_of = |d: NaiveDate| -> i64 {
                 (if self.cfg.week_monday { d.weekday().num_days_from_monday() } else { d.weekday().num_days_from_sunday() }) as i64
             };
@@ -744,25 +890,18 @@ impl App {
                 let d = start + CDur::days(i);
                 let col = (i / 7) as f32;
                 let row = (i % 7) as f32;
-                let cell = egui::Rect::from_min_size(
-                    pos2(rect.left() + col * (cs + gap), rect.top() + 16.0 + row * (cs + gap)),
-                    vec2(cs, cs),
-                );
+                let cell = Rect::from_min_size(pos2(rect.left() + col * (cs + gap), rect.top() + 16.0 + row * (cs + gap)), vec2(cs, cs));
                 let (g, a) = self.day_total(d);
                 let tot = g + a;
-                let fill = if tot > 0 {
-                    mix(th.cell(), th.accent, 0.25 + 0.75 * (tot as f32 / maxv as f32).sqrt())
-                } else {
-                    th.cell()
-                };
+                let fill = th.heat_color(if tot > 0 { (tot as f32 / maxv as f32).sqrt() } else { 0.0 });
                 ui.painter().rect_filled(cell, Rounding::same(2.0), fill);
                 if d == self.selected {
                     ui.painter().rect_stroke(cell, Rounding::same(2.0), Stroke::new(1.5_f32, th.text));
                 }
                 if row == 0.0 && d.day() <= 7 {
-                    ui.painter().text(pos2(cell.left(), rect.top()), Align2::LEFT_TOP, d.format("%b").to_string(), FontId::proportional(10.0), th.muted);
+                    ui.painter().text(pos2(cell.left(), rect.top()), Align2::LEFT_TOP, d.format("%b").to_string(), fid(&th, 10.0), th.muted);
                 }
-                let resp = ui.interact(cell, ui.id().with(("hm", i)), Sense::click());
+                let resp = ui.interact(cell, ui.id().with(("hm", i)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
                 if resp.clicked() {
                     pick = Some(d);
                 }
@@ -775,6 +914,9 @@ impl App {
         }
         if let Some(d) = pick {
             self.select_day(d);
+        }
+        if let Some((id, is_game)) = clicked_row {
+            self.jump_to_row(id, is_game);
         }
     }
 
@@ -804,20 +946,21 @@ impl App {
             Some(p) if today - p <= CDur::days(1) => run,
             _ => 0,
         };
-
         let game_sessions: i64 = self.rows.iter().filter(|r| r.category == "game").map(|r| r.sessions).sum();
+
+        let days_lbl = format!("{} days recorded", dates.len());
+        let sess_lbl = format!("{game_sessions} game sessions");
+        let rec_lbl = best.map(|(d, _)| d.format("%d %b %Y").to_string());
+        let str_lbl = format!("Longest: {longest}d");
+        let streak_val = format!("{current}d");
+
         ui.columns(4, |c| {
-            stat_card(&mut c[0], &th, "Total tracked (all time)", total, th.accent, Some((format!("{} days recorded", dates.len()), th.muted)));
-            stat_card(&mut c[1], &th, "Average per active day", avg, th.app, Some((format!("{game_sessions} game sessions in range"), th.muted)));
-            let b = best.map(|(d, _)| (d.format("%d %b %Y").to_string(), th.muted));
-            stat_card(&mut c[2], &th, "Record day", best.map(|x| x.1).unwrap_or(0), th.game, b);
-            card(&mut c[3], &th, |ui| {
-                ui.label(RichText::new("Streak (days with activity)").small().color(th.muted));
-                ui.label(RichText::new(format!("{current} 🔥")).size(28.0).strong().color(th.accent));
-                ui.label(RichText::new(format!("Longest: {longest} day(s)")).small().color(th.muted));
-            });
+            kpi_card(&mut c[0], &th, "All-Time Tracked", &fmt_dur(total), th.accent, Icon::Zap, Some((&days_lbl, th.muted)), &[]);
+            kpi_card(&mut c[1], &th, "Daily Average", &fmt_dur(avg), th.app, Icon::Clock, Some((&sess_lbl, th.app)), &[]);
+            kpi_card(&mut c[2], &th, "Record Day", &fmt_dur(best.map(|x| x.1).unwrap_or(0)), th.game, Icon::Target, rec_lbl.as_deref().map(|s| (s, th.game)), &[]);
+            kpi_card(&mut c[3], &th, "Current Streak", &streak_val, th.warning(), Icon::Flame, Some((&str_lbl, th.warning())), &[]);
         });
-        ui.add_space(10.0);
+        ui.add_space(th.gap());
 
         let mut sums = [0i64; 7];
         let mut counts = [0i64; 7];
@@ -827,30 +970,62 @@ impl App {
             counts[i] += 1;
         }
         let names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
-        let wk: Vec<(String, i64)> = (0..7)
-            .map(|i| (names[i].to_string(), if counts[i] > 0 { sums[i] / counts[i] } else { 0 }))
-            .collect();
+        let wk: Vec<(String, i64)> = (0..7).map(|i| (names[i].to_string(), if counts[i] > 0 { sums[i] / counts[i] } else { 0 })).collect();
         let hr: Vec<(String, i64)> = (0..24).map(|h| (format!("{h}"), self.hourly[h])).collect();
 
         ui.columns(2, |c| {
             card(&mut c[0], &th, |ui| {
-                section_title(ui, &th, "Average by weekday (all time)");
-                simple_bars(ui, &th, &wk, th.accent, 150.0, 1);
+                section_header(ui, &th, "Average by weekday", "All-time active-day averages");
+                ui.add_space(6.0);
+                simple_bars(ui, &th, &wk, th.accent, 160.0, 1);
             });
             card(&mut c[1], &th, |ui| {
-                section_title(ui, &th, &format!("Busiest hours ({})", self.range.label()));
-                simple_bars(ui, &th, &hr, th.game, 150.0, 3);
+                section_header(ui, &th, &format!("Busiest hours ({})", self.range.label()), "When you are most active on this PC");
+                ui.add_space(6.0);
+                simple_bars(ui, &th, &hr, th.game, 160.0, 3);
             });
         });
-        ui.add_space(10.0);
+        ui.add_space(th.gap());
+
+        let rows = self.rows.clone();
+        let live_key = self.live.as_ref().map(|l| l.key.clone());
+        let mut clicked = None;
         card(ui, &th, |ui| {
-            section_title(ui, &th, &format!("Most used ({})", self.range.label()));
-            ui.add_space(4.0);
-            activity_list(ui, &th, &self.rows, 10);
+            section_header(ui, &th, &format!("Most used ({})", self.range.label()), "Click any item to jump to its page");
+            ui.add_space(6.0);
+            clicked = self.activity_list(ui, &th, &rows, 10, live_key.as_deref());
         });
+        if let Some((id, is_game)) = clicked {
+            self.jump_to_row(id, is_game);
+        }
     }
 
-    // ------------------------------------------------------------ appearance
+    fn activity_list(
+        &self,
+        ui: &mut Ui,
+        th: &Theme,
+        rows: &[AppRow],
+        limit: usize,
+        live_key: Option<&str>,
+    ) -> Option<(i64, bool)> {
+        let shown: Vec<&AppRow> = rows.iter().filter(|r| r.seconds > 0).take(limit).collect();
+        if shown.is_empty() {
+            empty_state(ui, th, Icon::Clock, "Nothing recorded yet", "Tracked usage for this range will appear here.");
+            return None;
+        }
+        let max = shown[0].seconds.max(1);
+        let mut clicked = None;
+        for (i, r) in shown.iter().enumerate() {
+            let is_game = r.category == "game";
+            let is_live = live_key == Some(r.key.as_str());
+            if activity_bar_row(ui, th, i + 1, &r.name, is_game, r.seconds, max, is_live) {
+                clicked = Some((r.id, is_game));
+            }
+        }
+        clicked
+    }
+
+    // ------------------------------------------------------------ appearance studio
 
     fn save_theme(&mut self, ctx: &egui::Context) {
         self.theme.apply(ctx);
@@ -861,77 +1036,265 @@ impl App {
         let th = self.theme.clone();
         let ctx = ui.ctx().clone();
 
+        // Preset browser with vibe group filtering & mini UI-mockup swatches
         card(ui, &th, |ui| {
-            section_title(ui, &th, "Theme presets");
-            ui.label(RichText::new("Pick a vibe. Everything below can then be tweaked.").small().color(th.muted));
+            let group_id = Id::new("preset_group_filter");
+            let mut active_group: Option<ThemeGroup> = ctx.data(|d| d.get_temp(group_id)).unwrap_or(None);
+
+            ui.horizontal(|ui| {
+                section_header(ui, &th, "Theme library", "20 curated palettes — pick a base, then tune every token below");
+            });
             ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                if chip(ui, &th, "All (20)", active_group.is_none()) {
+                    active_group = None;
+                }
+                for g in ThemeGroup::ALL {
+                    if chip(ui, &th, g.label(), active_group == Some(g)) {
+                        active_group = Some(g);
+                    }
+                }
+            });
+            ctx.data_mut(|d| d.insert_temp(group_id, active_group));
+            ui.add_space(8.0);
+
             let mut chosen: Option<Theme> = None;
             ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
                 for p in Theme::presets() {
-                    let (rect, resp) = ui.allocate_exact_size(vec2(150.0, 74.0), Sense::click());
-                    let pr = Rounding::same(th.rounding);
-                    ui.painter().rect_filled(rect, pr, p.bg);
-                    ui.painter().rect_filled(egui::Rect::from_min_size(rect.min + vec2(8.0, 8.0), vec2(134.0, 28.0)), Rounding::same(6.0), p.card);
-                    for (i, col) in [p.accent, p.game, p.app].iter().enumerate() {
-                        ui.painter().circle_filled(rect.min + vec2(22.0 + i as f32 * 20.0, 22.0), 6.0, *col);
+                    if let Some(g) = active_group {
+                        if Theme::group_of(&p.name) != g {
+                            continue;
+                        }
                     }
-                    ui.painter().text(rect.left_bottom() + vec2(10.0, -8.0), Align2::LEFT_BOTTOM, &p.name, FontId::proportional(14.0), p.text);
+                    let (rect, resp) = ui.allocate_exact_size(vec2(162.0, 86.0), Sense::click());
+                    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                    let pr = Rounding::same(th.control_rounding().clamp(4.0, 14.0));
                     let selected = th.name == p.name;
-                    ui.painter().rect_stroke(
+                    let pt = ui.painter();
+
+                    if selected && th.glow_strength > 0.1 {
+                        pt.rect_stroke(rect.expand(2.0), pr, Stroke::new(2.0_f32, with_alpha(p.accent, 0.42)));
+                    }
+                    pt.rect_filled(rect, pr, p.bg);
+                    // Mini sidebar strip
+                    pt.rect_filled(
+                        Rect::from_min_size(rect.min, vec2(26.0, rect.height())),
+                        Rounding { nw: pr.nw, sw: pr.sw, ne: 0.0, se: 0.0 },
+                        p.side,
+                    );
+                    pt.rect_filled(Rect::from_min_size(rect.min + vec2(6.0, 10.0), vec2(14.0, 5.0)), Rounding::same(2.0), p.accent);
+                    pt.rect_filled(Rect::from_min_size(rect.min + vec2(6.0, 20.0), vec2(12.0, 4.0)), Rounding::same(2.0), with_alpha(p.muted, 0.65));
+                    pt.rect_filled(Rect::from_min_size(rect.min + vec2(6.0, 28.0), vec2(12.0, 4.0)), Rounding::same(2.0), with_alpha(p.muted, 0.45));
+                    // Mini card preview with palette dots & accent bar
+                    let cr = Rect::from_min_size(rect.min + vec2(34.0, 9.0), vec2(118.0, 42.0));
+                    pt.rect_filled(cr, Rounding::same(6.0), p.card);
+                    pt.rect_stroke(cr, Rounding::same(6.0), Stroke::new(1.0_f32, mix(p.card, p.text, 0.12)));
+                    for (i, col) in [p.accent, p.accent_alt, p.game, p.app].iter().enumerate() {
+                        pt.circle_filled(cr.min + vec2(13.0 + i as f32 * 16.0, 15.0), 5.0, *col);
+                    }
+                    pt.rect_filled(Rect::from_min_size(cr.min + vec2(8.0, 27.0), vec2(62.0, 5.0)), Rounding::same(2.5), p.accent);
+                    pt.rect_filled(Rect::from_min_size(cr.min + vec2(74.0, 27.0), vec2(34.0, 5.0)), Rounding::same(2.5), p.game);
+
+                    pt.text(rect.min + vec2(34.0, 69.0), Align2::LEFT_CENTER, &p.name, fid(&th, 12.5), p.text);
+                    if selected {
+                        paint_icon(pt, pos2(rect.right() - 14.0, rect.min.y + 69.0), 13.0, Icon::Check, p.accent, 2.0);
+                    }
+                    pt.rect_stroke(
                         rect,
                         pr,
-                        Stroke::new(if selected { 2.5_f32 } else { 1.0_f32 }, if selected { th.accent } else { th.border() }),
+                        Stroke::new(
+                            if selected { 2.0_f32 } else if resp.hovered() { 1.5_f32 } else { 1.0_f32 },
+                            if selected { th.accent } else if resp.hovered() { p.accent } else { th.border() },
+                        ),
                     );
-                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    if resp.clicked() {
                         chosen = Some(p);
                     }
                 }
             });
+
             if let Some(p) = chosen {
                 self.theme = p;
                 self.save_theme(&ctx);
             }
         });
-        ui.add_space(10.0);
+        ui.add_space(th.gap());
 
         let before = self.theme.clone();
-        card(ui, &th, |ui| {
-            section_title(ui, &th, "Customize colours");
-            ui.add_space(6.0);
-            egui::Grid::new("colors").num_columns(4).spacing([18.0, 10.0]).show(ui, |ui| {
-                color_row(ui, "Background", &mut self.theme.bg);
-                color_row(ui, "Sidebar", &mut self.theme.side);
-                ui.end_row();
-                color_row(ui, "Cards", &mut self.theme.card);
-                color_row(ui, "Text", &mut self.theme.text);
-                ui.end_row();
-                color_row(ui, "Muted text", &mut self.theme.muted);
-                color_row(ui, "Accent", &mut self.theme.accent);
-                ui.end_row();
-                color_row(ui, "Games colour", &mut self.theme.game);
-                color_row(ui, "Apps colour", &mut self.theme.app);
-                ui.end_row();
+        let mut copied_toast: Option<String> = None;
+        ui.columns(2, |c| {
+            // Surface, material & layout controls
+            card(&mut c[0], &th, |ui| {
+                section_header(ui, &th, "Surface & layout", "Control depth, spacing, glass, and motion");
+                ui.add_space(8.0);
+
+                ui.label(RichText::new("Card surface style").font(fid(&th, 12.0)).color(th.muted));
+                let surface_items: Vec<(SurfaceStyle, &str)> = SurfaceStyle::ALL.iter().map(|&s| (s, s.label())).collect();
+                if let Some(s) = segmented_control(ui, &th, "surface_style", &surface_items, self.theme.surface) {
+                    self.theme.surface = s;
+                }
+                ui.add_space(8.0);
+
+                ui.label(RichText::new("Layout density").font(fid(&th, 12.0)).color(th.muted));
+                let density_items: Vec<(Density, &str)> = Density::ALL.iter().map(|&d| (d, d.label())).collect();
+                if let Some(d) = segmented_control(ui, &th, "layout_density", &density_items, self.theme.effective_density()) {
+                    self.theme.set_density(d);
+                }
+                ui.add_space(10.0);
+
+                ui.add(egui::Slider::new(&mut self.theme.rounding, 0.0..=24.0).text("Corner roundness").suffix(" px"));
+                ui.add(egui::Slider::new(&mut self.theme.font_scale, 0.8..=1.4).text("Text scale").step_by(0.02));
+                ui.add(egui::Slider::new(&mut self.theme.card_opacity, 0.45..=1.0).text("Card opacity (backdrop)").step_by(0.01));
+                ui.add(egui::Slider::new(&mut self.theme.glow_strength, 0.0..=1.0).text("Accent glow").step_by(0.02));
+                ui.add(egui::Slider::new(&mut self.theme.border_strength, 0.0..=1.0).text("Border contrast").step_by(0.02));
+                ui.add_space(6.0);
+                toggle_row(ui, &th, "Reduce motion", "Disable pulsing dots and sliding animations", &mut self.theme.reduce_motion);
             });
-            ui.add_space(8.0);
-            ui.add(egui::Slider::new(&mut self.theme.rounding, 0.0..=24.0).text("Corner roundness"));
-            ui.add(egui::Slider::new(&mut self.theme.font_scale, 0.8..=1.4).text("Text size"));
-            ui.checkbox(&mut self.theme.compact, "Compact spacing");
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui.button("🎲  Surprise me").on_hover_text("Generate a random colour scheme").clicked() {
-                    self.theme = random_theme(&self.theme);
+
+            // Color tokens + live WCAG contrast checker
+            card(&mut c[1], &th, |ui| {
+                let ratio = wcag_ratio(self.theme.text, self.theme.card);
+                let muted_ratio = wcag_ratio(self.theme.muted, self.theme.card);
+                let accent_ratio = wcag_ratio(contrast(self.theme.accent), self.theme.accent);
+                let (grade, grade_col) = if ratio >= 7.0 {
+                    (format!("AAA  {ratio:.1}:1"), th.success())
+                } else if ratio >= 4.5 {
+                    (format!("AA  {ratio:.1}:1"), th.accent_alt)
+                } else {
+                    (format!("LOW  {ratio:.1}:1"), th.danger())
+                };
+
+                ui.horizontal(|ui| {
+                    section_header(ui, &th, "Color tokens", "");
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let tip = format!(
+                            "WCAG 2.1 Contrast\nText on Card: {ratio:.1}:1\nMuted on Card: {muted_ratio:.1}:1\nOn-Accent Text: {accent_ratio:.1}:1"
+                        );
+                        let resp = ui.scope(|ui| {
+                            badge_pill(ui, &th, &grade, grade_col);
+                        }).response;
+                        resp.on_hover_text(tip);
+                    });
+                });
+                ui.label(RichText::new("Click a swatch to edit or a hex value to copy. Saves automatically.").font(fid(&th, 11.5)).color(th.muted));
+                ui.add_space(8.0);
+
+                // Live palette spectrum strip
+                let strip_cols = [
+                    self.theme.bg,
+                    self.theme.side,
+                    self.theme.card,
+                    self.theme.accent,
+                    self.theme.accent_alt,
+                    self.theme.game,
+                    self.theme.app,
+                ];
+                let (sr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 8.0), Sense::hover());
+                let sw = sr.width() / strip_cols.len() as f32;
+                let sp = ui.painter();
+                for (i, col) in strip_cols.iter().enumerate() {
+                    let seg = Rect::from_min_size(
+                        pos2(sr.left() + i as f32 * sw, sr.top()),
+                        vec2(if i == strip_cols.len() - 1 { sr.right() - (sr.left() + i as f32 * sw) } else { sw + 0.5 }, sr.height()),
+                    );
+                    let rr = if i == 0 {
+                        Rounding { nw: 4.0, sw: 4.0, ne: 0.0, se: 0.0 }
+                    } else if i == strip_cols.len() - 1 {
+                        Rounding { nw: 0.0, sw: 0.0, ne: 4.0, se: 4.0 }
+                    } else {
+                        Rounding::ZERO
+                    };
+                    sp.rect_filled(seg, rr, *col);
                 }
-                if ui.button("Reset to Midnight").clicked() {
-                    self.theme = Theme::default_theme();
+                sp.rect_stroke(sr, Rounding::same(4.0), Stroke::new(1.0_f32, with_alpha(th.text, 0.14)));
+                ui.add_space(10.0);
+
+                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                let wide_surfaces = ui.available_width() >= 420.0 && th.font_scale <= 1.2;
+
+                token_group_label(ui, &th, "SURFACES");
+                if wide_surfaces {
+                    ui.columns(3, |tc| {
+                        if let Some(m) = token_tile(&mut tc[0], &th, "Background", &mut self.theme.bg) { copied_toast = Some(m); }
+                        if let Some(m) = token_tile(&mut tc[1], &th, "Sidebar", &mut self.theme.side) { copied_toast = Some(m); }
+                        if let Some(m) = token_tile(&mut tc[2], &th, "Cards", &mut self.theme.card) { copied_toast = Some(m); }
+                    });
+                } else {
+                    ui.columns(2, |tc| {
+                        if let Some(m) = token_tile(&mut tc[0], &th, "Background", &mut self.theme.bg) { copied_toast = Some(m); }
+                        if let Some(m) = token_tile(&mut tc[1], &th, "Sidebar", &mut self.theme.side) { copied_toast = Some(m); }
+                    });
+                    ui.add_space(4.0);
+                    ui.columns(2, |tc| {
+                        if let Some(m) = token_tile(&mut tc[0], &th, "Cards", &mut self.theme.card) { copied_toast = Some(m); }
+                    });
                 }
+                ui.add_space(8.0);
+
+                token_group_label(ui, &th, "TYPOGRAPHY");
+                ui.columns(2, |tc| {
+                    if let Some(m) = token_tile(&mut tc[0], &th, "Text", &mut self.theme.text) { copied_toast = Some(m); }
+                    if let Some(m) = token_tile(&mut tc[1], &th, "Muted text", &mut self.theme.muted) { copied_toast = Some(m); }
+                });
+                ui.add_space(8.0);
+
+                token_group_label(ui, &th, "ACCENTS & CHARTS");
+                ui.columns(2, |tc| {
+                    if let Some(m) = token_tile(&mut tc[0], &th, "Accent", &mut self.theme.accent) { copied_toast = Some(m); }
+                    if let Some(m) = token_tile(&mut tc[1], &th, "Secondary accent", &mut self.theme.accent_alt) { copied_toast = Some(m); }
+                });
+                ui.add_space(4.0);
+                ui.columns(2, |tc| {
+                    if let Some(m) = token_tile(&mut tc[0], &th, "Games", &mut self.theme.game) { copied_toast = Some(m); }
+                    if let Some(m) = token_tile(&mut tc[1], &th, "Apps", &mut self.theme.app) { copied_toast = Some(m); }
+                });
+
+                ui.add_space(10.0);
+                let (sep, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+                ui.painter().line_segment([sep.left_center(), sep.right_center()], Stroke::new(1.0_f32, with_alpha(th.border(), 0.85)));
+                ui.add_space(8.0);
+
+                ui.horizontal_wrapped(|ui| {
+                    if icon_button(ui, &th, Some(Icon::Dice), "Surprise me", false) {
+                        let seed = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.subsec_nanos())
+                            .unwrap_or(1_234_567);
+                        self.theme = self.theme.random_from(seed);
+                    }
+                    if icon_button(ui, &th, Some(Icon::Reset), "Default (Neon Arcade)", false) {
+                        self.theme = Theme::default_theme();
+                    }
+                    if secondary_button(ui, &th, "Midnight") {
+                        if let Some(m) = Theme::by_name("Midnight") {
+                            self.theme = m;
+                        }
+                    }
+                });
             });
         });
+
+        if let Some(msg) = copied_toast {
+            self.toast(msg);
+        }
+
+        let colors_changed = self.theme.bg != before.bg
+            || self.theme.side != before.side
+            || self.theme.card != before.card
+            || self.theme.text != before.text
+            || self.theme.muted != before.muted
+            || self.theme.accent != before.accent
+            || self.theme.accent_alt != before.accent_alt
+            || self.theme.game != before.game
+            || self.theme.app != before.app;
         if self.theme != before {
-            if self.theme.name == before.name {
+            if colors_changed && self.theme.name == before.name {
                 self.theme.name = "Custom".to_string();
             }
             self.save_theme(&ctx);
         }
+        ui.add_space(th.gap());
     }
 
     // ------------------------------------------------------------ settings
@@ -940,37 +1303,48 @@ impl App {
         let th = self.theme.clone();
         let before = self.cfg.clone();
 
-        card(ui, &th, |ui| {
-            section_title(ui, &th, "Background & startup");
-            ui.add_space(4.0);
-            ui.checkbox(&mut self.cfg.close_to_tray, "Closing the window keeps tracking in the system tray");
-            ui.checkbox(&mut self.cfg.autostart, "Start with Windows");
-            ui.add_enabled(self.cfg.autostart, egui::Checkbox::new(&mut self.cfg.start_minimized, "…and start hidden in the tray"));
-            if self.tray.is_none() {
-                ui.label(RichText::new("The tray icon could not be created, so the window will close normally.").small().color(WARN));
-            }
+        ui.columns(2, |c| {
+            card(&mut c[0], &th, |ui| {
+                section_header(ui, &th, "Background & startup", "Keep tracking smoothly in the system tray");
+                ui.add_space(8.0);
+                toggle_row(ui, &th, "Close to tray", "Hide the window instead of quitting when you click X", &mut self.cfg.close_to_tray);
+                ui.add_space(4.0);
+                toggle_row(ui, &th, "Start with Windows", "Launch automatically on sign-in", &mut self.cfg.autostart);
+                ui.add_space(4.0);
+                ui.add_enabled_ui(self.cfg.autostart, |ui| {
+                    toggle_row(ui, &th, "Start minimized", "Begin hidden in the tray on startup", &mut self.cfg.start_minimized);
+                });
+                if self.tray.is_none() {
+                    ui.add_space(6.0);
+                    badge_pill(ui, &th, "Tray icon unavailable — window closes normally", th.warning());
+                }
+            });
+
+            card(&mut c[1], &th, |ui| {
+                section_header(ui, &th, "Tracking rules", "Idle timeout, pause switch, and calendar start");
+                ui.add_space(8.0);
+                let mut paused = self.state.paused.load(Ordering::Relaxed);
+                if toggle_row(ui, &th, "Pause tracking", "Temporarily stop recording active windows", &mut paused) {
+                    self.state.paused.store(paused, Ordering::Relaxed);
+                }
+                ui.add_space(4.0);
+                toggle_row(ui, &th, "Weeks start on Monday", "Used by the History calendar and year heatmap", &mut self.cfg.week_monday);
+                ui.add_space(8.0);
+                ui.add(egui::Slider::new(&mut self.cfg.idle_minutes, 1..=60).text("Idle timeout").suffix(" min"));
+            });
         });
-        ui.add_space(10.0);
+        ui.add_space(th.gap());
 
         card(ui, &th, |ui| {
-            section_title(ui, &th, "Tracking");
-            ui.add_space(4.0);
-            let mut paused = self.state.paused.load(Ordering::Relaxed);
-            if ui.checkbox(&mut paused, "Pause tracking").changed() {
-                self.state.paused.store(paused, Ordering::Relaxed);
-            }
-            ui.add(egui::Slider::new(&mut self.cfg.idle_minutes, 1..=60).text("A game/app session ends after idle (minutes)"));
-            ui.checkbox(&mut self.cfg.week_monday, "Weeks start on Monday");
-        });
-        ui.add_space(10.0);
-
-        card(ui, &th, |ui| {
-            section_title(ui, &th, "Daily limits (0 = off)");
-            ui.label(RichText::new("A warning pops up once per day when you pass a limit.").small().color(th.muted));
-            ui.add_space(4.0);
-            ui.add(egui::Slider::new(&mut self.cfg.game_limit_min, 0..=720).text("Games per day (min)"));
-            ui.add(egui::Slider::new(&mut self.cfg.total_limit_min, 0..=1440).text("Total screen time per day (min)"));
-            ui.checkbox(&mut self.cfg.limit_popup, "Show a pop-up warning");
+            section_header(ui, &th, "Daily limits", "Set to 0 to disable — warns once per day when exceeded");
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.add(egui::Slider::new(&mut self.cfg.game_limit_min, 0..=720).text("Games per day").suffix(" min"));
+                ui.add_space(16.0);
+                ui.add(egui::Slider::new(&mut self.cfg.total_limit_min, 0..=1440).text("Total screen time").suffix(" min"));
+            });
+            ui.add_space(6.0);
+            toggle_row(ui, &th, "Pop-up warning", "Show a reminder notification once a daily limit is reached", &mut self.cfg.limit_popup);
         });
 
         if self.cfg != before {
@@ -984,59 +1358,79 @@ impl App {
                 }
             }
         }
-        ui.add_space(10.0);
+        ui.add_space(th.gap());
 
-        card(ui, &th, |ui| {
-            section_title(ui, &th, "Not tracked");
-            ui.label(RichText::new("Programs you told the tracker to ignore.").small().color(th.muted));
-            if self.ignored.is_empty() {
-                ui.label(RichText::new("None").color(th.muted));
-            }
-            let mut undo: Option<i64> = None;
-            for r in &self.ignored {
-                ui.horizontal(|ui| {
-                    ui.label(&r.name);
-                    if ui.small_button("Track again").clicked() {
-                        undo = Some(r.id);
+        ui.columns(2, |c| {
+            card(&mut c[0], &th, |ui| {
+                section_header(ui, &th, "Ignored programs", "Excluded from tracking and charts");
+                ui.add_space(8.0);
+                if self.ignored.is_empty() {
+                    ui.label(RichText::new("No programs are currently ignored.").font(fid(&th, 12.0)).color(th.muted));
+                } else {
+                    let mut undo: Option<i64> = None;
+                    for r in &self.ignored {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(&r.name).font(fid(&th, 12.5)).color(th.text));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if secondary_button(ui, &th, "Track again") {
+                                    undo = Some(r.id);
+                                }
+                            });
+                        });
                     }
-                });
-            }
-            if let Some(id) = undo {
-                let _ = self.db.set_ignored(id, false);
-                self.refresh();
-            }
-        });
-        ui.add_space(10.0);
-
-        card(ui, &th, |ui| {
-            section_title(ui, &th, "Your data");
-            ui.label(RichText::new("Nothing ever leaves your PC. History is kept forever unless you erase it.").small().color(th.muted));
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("Open data folder").clicked() {
-                    system::open_folder(&self.data_dir);
-                }
-                if ui.button("Export history to CSV…").clicked() {
-                    self.export_csv();
-                }
-                if ui.button("Optimize database storage").on_hover_text("Compacts SQLite free space and WAL logs without losing any history").clicked() {
-                    match self.db.optimize_storage() {
-                        Ok(_) => self.toast("Database compacted and optimized"),
-                        Err(e) => self.toast(format!("Optimization failed: {e}")),
+                    if let Some(id) = undo {
+                        let _ = self.db.set_ignored(id, false);
+                        self.refresh();
                     }
-                }
-                if ui.button("Back up database…").clicked() {
-                    self.backup();
                 }
             });
-            ui.add_space(10.0);
-            ui.label(RichText::new("Danger zone").color(WARN));
-            if ui.button("Erase all usage history…").clicked() {
-                self.confirm_erase = true;
-            }
+
+            card(&mut c[1], &th, |ui| {
+                section_header(ui, &th, "Local data & storage", "100% offline — nothing ever leaves your PC");
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    if icon_button(ui, &th, Some(Icon::Folder), "Data folder", false) {
+                        system::open_folder(&self.data_dir);
+                    }
+                    if icon_button(ui, &th, Some(Icon::Download), "Export CSV", false) {
+                        self.export_csv();
+                    }
+                    if icon_button(ui, &th, Some(Icon::Zap), "Optimize DB", false) {
+                        match self.db.optimize_storage() {
+                            Ok(_) => self.toast("Database compacted and optimized"),
+                            Err(e) => self.toast(format!("Optimization failed: {e}")),
+                        }
+                    }
+                    if icon_button(ui, &th, Some(Icon::Database), "Back up DB", false) {
+                        self.backup();
+                    }
+                });
+            });
         });
-        ui.add_space(10.0);
-        ui.label(RichText::new(format!("PC Time Tracker v{}", env!("CARGO_PKG_VERSION"))).small().color(th.muted));
+        ui.add_space(th.gap());
+
+        card_styled(ui, &th, th.card_pad(), Some(th.danger()), false, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        let (ir, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+                        paint_icon(ui.painter(), ir.center(), 16.0, Icon::Warning, th.danger(), 1.8);
+                        ui.label(RichText::new("Danger zone").font(fid(&th, 14.5)).strong().color(th.danger()));
+                    });
+                    ui.label(RichText::new("Permanently remove all recorded usage history, days, and sessions.").font(fid(&th, 12.0)).color(th.muted));
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if danger_button(ui, &th, "Erase all history...") {
+                        self.confirm_erase = true;
+                    }
+                });
+            });
+        });
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("PC Time Tracker v{}", env!("CARGO_PKG_VERSION"))).font(fid(&th, 11.0)).color(th.muted));
+            badge_pill(ui, &th, "Local SQLite", th.accent_alt);
+        });
     }
 
     fn export_csv(&mut self) {
@@ -1052,7 +1446,7 @@ impl App {
             out.push_str(&format!("{},\"{}\",{},{},{}\n", d, n.replace('"', "\"\""), c, s, fmt_dur(s)));
         }
         match std::fs::write(&path, out) {
-            Ok(_) => self.toast("History exported"),
+            Ok(_) => self.toast("History exported to CSV"),
             Err(e) => self.toast(format!("Export failed: {e}")),
         }
     }
@@ -1066,37 +1460,41 @@ impl App {
             return;
         };
         match self.db.backup_to(&path) {
-            Ok(_) => self.toast("Backup saved"),
+            Ok(_) => self.toast("Database backup saved"),
             Err(e) => self.toast(format!("Backup failed: {e}")),
         }
     }
 
-    // ------------------------------------------------------------ popups
+    // ------------------------------------------------------------ popups & toast
 
     fn popups(&mut self, ctx: &egui::Context) {
         let th = self.theme.clone();
 
         if let Some((id, mut name)) = self.renaming.take() {
             let (mut keep, mut save) = (true, false);
-            egui::Window::new("Rename")
+            egui::Window::new("Rename entry")
                 .collapsible(false)
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    let resp = ui.add(egui::TextEdit::singleline(&mut name).desired_width(280.0));
-                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let resp = ui.add(egui::TextEdit::singleline(&mut name).desired_width(290.0));
+                    resp.request_focus();
+                    let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                    ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if primary_button(ui, &th, "Save") || enter {
+                        if primary_button(ui, &th, "Save name") || enter {
                             save = true;
                             keep = false;
                         }
-                        if ui.button("Cancel").clicked() {
+                        if secondary_button(ui, &th, "Cancel") || esc {
                             keep = false;
                         }
                     });
                 });
             if save && !name.trim().is_empty() {
                 let _ = self.db.rename_app(id, name.trim());
+                self.toast("Entry renamed");
                 self.refresh();
             }
             if keep {
@@ -1106,20 +1504,21 @@ impl App {
 
         if self.confirm_erase {
             let mut close = false;
-            egui::Window::new("Erase history?")
+            egui::Window::new("Erase all history?")
                 .collapsible(false)
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    ui.label("This permanently deletes ALL recorded usage, every day, every program and session.");
-                    ui.label(RichText::new("Tip: use “Back up database…” first.").small().color(th.muted));
-                    ui.add_space(8.0);
+                    ui.label(RichText::new("This permanently deletes ALL recorded usage, days, programs, and sessions.").color(th.text));
+                    ui.label(RichText::new("Tip: use Back up DB first if you want a safety copy.").font(fid(&th, 11.5)).color(th.muted));
+                    ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if ui.add(egui::Button::new(RichText::new("Yes, erase everything").color(Color32::WHITE)).fill(WARN)).clicked() {
+                        if danger_button(ui, &th, "Yes, erase everything") {
                             let _ = self.db.erase_usage();
+                            self.toast("All usage history erased");
                             close = true;
                         }
-                        if ui.button("Cancel").clicked() {
+                        if secondary_button(ui, &th, "Cancel") || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                             close = true;
                         }
                     });
@@ -1135,15 +1534,20 @@ impl App {
             self.toast = None;
         }
         if let Some((msg, _)) = self.toast.clone() {
-            egui::Area::new(egui::Id::new("toast"))
-                .anchor(Align2::RIGHT_BOTTOM, [-20.0, -20.0])
+            egui::Area::new(Id::new("toast"))
+                .order(egui::Order::Foreground)
+                .anchor(Align2::RIGHT_BOTTOM, [-22.0, -22.0])
                 .show(ctx, |ui| {
-                    card_with(ui, &th, 12.0, |ui| {
+                    card_styled(ui, &th, 12.0, Some(th.accent), false, |ui| {
                         ui.set_max_width(360.0);
-                        ui.label(RichText::new(msg).color(th.text));
+                        ui.horizontal(|ui| {
+                            let (ir, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                            paint_icon(ui.painter(), ir.center(), 14.0, Icon::Check, th.accent, 2.0);
+                            ui.label(RichText::new(msg).font(fid(&th, 12.5)).color(th.text));
+                        });
                     });
                 });
-            ctx.request_repaint_after(Duration::from_millis(500));
+            ctx.request_repaint_after(Duration::from_millis(400));
         }
     }
 }
@@ -1152,23 +1556,26 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let frame_t = Instant::now();
         self.fx_ready();
+        crate::perf::mark("update: jobs");
         self.process_jobs(ctx);
+        crate::perf::mark("update: auto covers");
         self.ensure_auto_covers(ctx);
+        crate::perf::mark("update: overlay");
         crate::overlay::tick(self, ctx);
 
         if self.last_refresh.elapsed() >= Duration::from_secs(2) {
             self.refresh();
         }
-        // Automatically extract the .exe icon of the live running program so the overlay always shows its logo.
         if let Some(l) = self.live.clone() {
             if let Some(r) = self.rows.iter().find(|r| r.key == l.key).cloned() {
                 self.ensure_icon(ctx, &r);
             }
         }
+        crate::perf::mark("update: drops");
         self.handle_drops(ctx);
 
-        // The X button hides the window to the tray instead of quitting.
         if ctx.input(|i| i.viewport().close_requested()) && self.cfg.close_to_tray && self.tray.is_some() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             system::hide_main_window();
@@ -1192,10 +1599,17 @@ impl eframe::App for App {
             .map(|r| r.category == "game")
             .unwrap_or(false);
 
+        crate::perf::mark("update: background");
         crate::fx::paint_background(ctx, &self.lib.fx, &self.theme, gaming_throttle);
-        self.sidebar(ctx);
-        let th = self.theme.clone();
         let has_backdrop = crate::fx::has_custom_backdrop(&self.lib.fx);
+        set_backdrop_flag(ctx, has_backdrop);
+
+        crate::perf::mark("update: sidebar");
+        let side_t = Instant::now();
+        self.sidebar(ctx);
+        crate::perf::slow("sidebar", side_t);
+        let th = self.theme.clone();
+        let page_t = Instant::now();
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
@@ -1203,28 +1617,29 @@ impl eframe::App for App {
                     .inner_margin(Margin::symmetric(24.0, 18.0)),
             )
             .show(ctx, |ui| {
+                crate::perf::mark("page: header");
                 self.header(ui);
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     match self.tab {
-                        Tab::Overview => self.page_overview(ui),
-                        Tab::Games => self.page_games(ui),
-                        Tab::Apps => self.page_apps(ui),
-                        Tab::History => self.page_history(ui),
-                        Tab::Insights => self.page_insights(ui),
+                        Tab::Overview => { crate::perf::mark("page: overview"); self.page_overview(ui) }
+                        Tab::Games => { crate::perf::mark("page: games"); self.page_games(ui) }
+                        Tab::Apps => { crate::perf::mark("page: apps"); self.page_apps(ui) }
+                        Tab::History => { crate::perf::mark("page: history"); self.page_history(ui) }
+                        Tab::Insights => { crate::perf::mark("page: insights"); self.page_insights(ui) }
                         Tab::Appearance => {
                             self.page_appearance(ui);
                             self.page_fx(ui);
                         }
-                        Tab::Overlay => self.page_overlay(ui),
-                        Tab::Settings => self.page_settings(ui),
+                        Tab::Overlay => { crate::perf::mark("page: overlay"); self.page_overlay(ui) }
+                        Tab::Settings => { crate::perf::mark("page: settings"); self.page_settings(ui) }
                     }
                     ui.add_space(20.0);
                 });
             });
 
         // Ctrl+K Quick Switcher & Instant Launcher
-        let quick_open_id = egui::Id::new("quick_switcher_open");
-        let quick_q_id = egui::Id::new("quick_switcher_query");
+        let quick_open_id = Id::new("quick_switcher_open");
+        let quick_q_id = Id::new("quick_switcher_query");
         if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::K)) {
             let open = ctx.data_mut(|d| *d.get_temp_mut_or_default::<bool>(quick_open_id));
             ctx.data_mut(|d| {
@@ -1237,63 +1652,104 @@ impl eframe::App for App {
         if ctx.data_mut(|d| *d.get_temp_mut_or_default::<bool>(quick_open_id)) {
             let mut q = ctx.data_mut(|d| d.get_temp_mut_or_default::<String>(quick_q_id).clone());
             let mut close = false;
+            let mut jump: Option<(i64, bool)> = None;
+            let mut to_launch: Option<String> = None;
+
             egui::Window::new("Quick Switcher")
                 .title_bar(false)
                 .collapsible(false)
                 .resizable(false)
                 .order(egui::Order::Foreground)
-                .anchor(Align2::CENTER_TOP, [0.0, 90.0])
-                .fixed_size([450.0, 320.0])
+                .anchor(Align2::CENTER_TOP, [0.0, 88.0])
+                .fixed_size([490.0, 350.0])
+                .frame(
+                    egui::Frame::none()
+                        .fill(th.elevated())
+                        .rounding(Rounding::same(th.card_rounding()))
+                        .stroke(Stroke::new(1.2_f32, th.border_strong()))
+                        .inner_margin(Margin::same(14.0)),
+                )
                 .show(ctx, |ui| {
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut q)
-                            .desired_width(f32::INFINITY)
-                            .hint_text("Type a game or app name to jump or launch… (Esc to close)"),
-                    );
-                    resp.request_focus();
+                    ui.horizontal(|ui| {
+                        let (ir, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+                        paint_icon(ui.painter(), ir.center(), 15.0, Icon::Search, th.accent, 1.7);
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut q)
+                                .frame(false)
+                                .desired_width(ui.available_width() - 52.0)
+                                .hint_text("Search games or apps to jump or launch..."),
+                        );
+                        resp.request_focus();
+                        kbd_pill(ui, &th, "ESC");
+                    });
                     if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                         close = true;
                     }
                     ui.separator();
+
                     let ql = q.trim().to_lowercase();
-                    let matches: Vec<(i64, String, String, i64, String)> = self
+                    let matches: Vec<(i64, String, bool, i64, String)> = self
                         .rows
                         .iter()
                         .filter(|r| ql.is_empty() || r.name.to_lowercase().contains(&ql) || r.exe.to_lowercase().contains(&ql))
-                        .take(12)
-                        .map(|r| (r.id, r.name.clone(), r.category.clone(), r.seconds, r.path.clone()))
+                        .take(14)
+                        .map(|r| (r.id, r.name.clone(), r.category == "game", r.seconds, r.path.clone()))
                         .collect();
+
+                    if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        if let Some((id, _, is_game, _, _)) = matches.first() {
+                            jump = Some((*id, *is_game));
+                            close = true;
+                        }
+                    }
+
                     egui::ScrollArea::vertical().show(ui, |ui| {
-                        for (id, name, category, seconds, path) in matches {
-                            ui.horizontal(|ui| {
-                                let badge = if category == "game" { "🎮" } else { "💻" };
-                                if ui
-                                    .selectable_label(false, format!("{badge}  {}  ({})", name, fmt_dur(seconds)))
-                                    .clicked()
-                                {
-                                    if category == "game" {
-                                        self.tab = Tab::Games;
-                                        self.select_game(id);
-                                    } else {
-                                        self.tab = Tab::Apps;
-                                    }
+                        if matches.is_empty() {
+                            empty_state(ui, &th, Icon::Search, "No matches", "Try a different game or executable name.");
+                        }
+                        for (i, (id, name, is_game, seconds, path)) in matches.into_iter().enumerate() {
+                            let col = if is_game { th.game } else { th.app };
+                            let (row_rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
+                            let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                            let p = ui.painter();
+                            if resp.hovered() || i == 0 {
+                                p.rect_filled(row_rect, Rounding::same(6.0), with_alpha(col, if resp.hovered() { 0.16 } else { 0.08 }));
+                            }
+                            paint_icon(p, pos2(row_rect.left() + 14.0, row_rect.center().y), 14.0, if is_game { Icon::Games } else { Icon::Apps }, col, 1.5);
+                            let name_right = row_rect.right() - if path.is_empty() { 80.0 } else { 150.0 };
+                            let name_rect = Rect::from_min_max(pos2(row_rect.left() + 30.0, row_rect.top()), pos2(name_right.max(row_rect.left() + 80.0), row_rect.bottom()));
+                            ui.painter_at(name_rect).text(pos2(name_rect.left(), name_rect.center().y), Align2::LEFT_CENTER, &name, fid(&th, 13.0), th.text);
+                            p.text(pos2(row_rect.right() - if path.is_empty() { 10.0 } else { 78.0 }, row_rect.center().y), Align2::RIGHT_CENTER, fmt_dur(seconds), fid(&th, 11.5), th.muted);
+
+                            if !path.is_empty() {
+                                let play_rect = Rect::from_min_size(pos2(row_rect.right() - 68.0, row_rect.center().y - 11.0), vec2(60.0, 22.0));
+                                let presp = ui.interact(play_rect, ui.id().with(("qk_play", id)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+                                p.rect_filled(play_rect, Rounding::same(5.0), if presp.hovered() { th.accent } else { th.cell() });
+                                let pfg = if presp.hovered() { contrast(th.accent) } else { th.text };
+                                paint_icon(p, pos2(play_rect.left() + 13.0, play_rect.center().y), 9.0, Icon::Play, pfg, 1.4);
+                                p.text(pos2(play_rect.left() + 23.0, play_rect.center().y), Align2::LEFT_CENTER, "Play", fid(&th, 11.0), pfg);
+                                if presp.clicked() {
+                                    to_launch = Some(path);
                                     close = true;
                                 }
-                                if !path.is_empty() {
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if ui.small_button("▶ Play").clicked() {
-                                            match crate::library::launch(&path) {
-                                                Ok(_) => self.toast("Starting…"),
-                                                Err(e) => self.toast(format!("Could not start it: {e}")),
-                                            }
-                                            close = true;
-                                        }
-                                    });
-                                }
-                            });
+                            }
+                            if resp.clicked() && to_launch.is_none() {
+                                jump = Some((id, is_game));
+                                close = true;
+                            }
                         }
                     });
                 });
+
+            if let Some(path) = to_launch {
+                match crate::library::launch(&path) {
+                    Ok(_) => self.toast("Launching..."),
+                    Err(e) => self.toast(format!("Could not start it: {e}")),
+                }
+            }
+            if let Some((id, is_game)) = jump {
+                self.jump_to_row(id, is_game);
+            }
             ctx.data_mut(|d| {
                 d.insert_temp(quick_q_id, q);
                 if close {
@@ -1302,107 +1758,123 @@ impl eframe::App for App {
             });
         }
 
+        crate::perf::slow(&format!("page: {}", self.tab.title()), page_t);
+        crate::perf::mark("update: popups");
         self.popups(ctx);
-
-        // Low power, but fast enough that the "Running" timers tick every second.
+        crate::perf::slow("whole frame", frame_t);
         ctx.request_repaint_after(Duration::from_secs(1));
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        // Ask the tracker to save its last few seconds, then give it a moment.
         self.state.quit.store(true, Ordering::Relaxed);
         std::thread::sleep(Duration::from_millis(1200));
     }
 }
+
 // ---------------------------------------------------------------- helpers
 
-fn pct_of(part: i64, total: i64) -> String {
-    if total <= 0 {
-        "0% of total".to_string()
-    } else {
-        format!("{:.0}% of total", part as f32 / total as f32 * 100.0)
-    }
-}
-
-fn nav_item(ui: &mut Ui, th: &Theme, idx: usize, label: &str, selected: bool, animate: bool) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
-    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-    let r = Rounding::same(th.rounding);
-    let sel_t = ui.ctx().animate_bool_with_time(
-        ui.id().with(("nav_sel", idx)),
-        selected,
-        if animate { 0.16 } else { 0.01 },
-    );
-    let hov_t = ui.ctx().animate_bool_with_time(
-        ui.id().with(("nav_hov", idx)),
-        resp.hovered() && !selected,
-        if animate { 0.12 } else { 0.01 },
-    );
+fn sidebar_nav_item(ui: &mut Ui, th: &Theme, idx: usize, tab: Tab, selected: bool, count: Option<usize>) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    let r = Rounding::same(th.control_rounding().min(10.0));
+    let sel_t = ui.ctx().animate_bool_with_time(ui.id().with(("nav_sel", idx)), selected, th.anim_time(0.15));
+    let hov_t = ui.ctx().animate_bool_with_time(ui.id().with(("nav_hov", idx)), resp.hovered() && !selected, th.anim_time(0.10));
+    let p = ui.painter();
 
     if sel_t > 0.01 {
-        let fill = mix(th.side, th.accent, 0.28 * sel_t);
-        ui.painter().rect_filled(rect, r, fill);
-        let pill_h = (rect.height() - 16.0) * sel_t;
+        let fill = mix(th.side, th.accent, if th.is_light() { 0.14 * sel_t } else { 0.24 * sel_t });
+        p.rect_filled(rect, r, fill);
+        let pill_h = (rect.height() - 14.0) * sel_t;
         let cy = rect.center().y;
-        ui.painter().rect_filled(
-            egui::Rect::from_min_size(pos2(rect.left(), cy - pill_h / 2.0), vec2(4.0, pill_h)),
-            Rounding::same(2.0),
-            th.accent,
-        );
+        let pill = Rect::from_min_size(pos2(rect.left() + 2.0, cy - pill_h * 0.5), vec2(3.2, pill_h));
+        if th.glow_strength > 0.12 {
+            p.rect_stroke(pill.expand(1.5), Rounding::same(2.0), Stroke::new(1.5_f32, th.glow(th.accent, 0.35 * sel_t)));
+        }
+        p.rect_filled(pill, Rounding::same(2.0), th.accent);
     } else if hov_t > 0.01 {
-        ui.painter().rect_filled(rect, r, mix(th.side, th.text, 0.07 * hov_t));
+        p.rect_filled(rect, r, mix(th.side, th.text, 0.06 * hov_t));
     }
-    let color = mix(th.muted, th.text, sel_t.max(hov_t * 0.65));
-    ui.painter().text(rect.left_center() + vec2(16.0, 0.0), Align2::LEFT_CENTER, label, FontId::proportional(15.0), color);
+
+    let icon_col = if selected { th.accent } else { mix(th.muted, th.text, hov_t * 0.7) };
+    let text_col = mix(th.muted, th.text, sel_t.max(hov_t * 0.75));
+    paint_icon(p, pos2(rect.left() + 18.0, rect.center().y), 15.0, tab.icon(), icon_col, if selected { 1.8 } else { 1.5 });
+    p.text(pos2(rect.left() + 36.0, rect.center().y), Align2::LEFT_CENTER, tab.title(), fid(th, 13.5), text_col);
+
+    if let Some(n) = count.filter(|&c| c > 0) {
+        let gal = p.layout_no_wrap(n.to_string(), fid(th, 10.0), if selected { th.accent } else { th.muted });
+        let br = Rect::from_min_size(pos2(rect.right() - gal.size().x - 16.0, rect.center().y - 8.5), vec2(gal.size().x + 10.0, 17.0));
+        p.rect_filled(br, Rounding::same(99.0), if selected { with_alpha(th.accent, 0.18) } else { th.cell() });
+        p.galley(br.center() - gal.size() * 0.5, gal, if selected { th.accent } else { th.muted });
+    }
     resp.clicked()
 }
 
-fn activity_list(ui: &mut Ui, th: &Theme, rows: &[AppRow], limit: usize) {
-    let shown: Vec<&AppRow> = rows.iter().filter(|r| r.seconds > 0).take(limit).collect();
-    if shown.is_empty() {
-        ui.label(RichText::new("Nothing recorded yet.").color(th.muted));
-        return;
-    }
-    let max = shown[0].seconds.max(1);
-    for r in shown {
-        ui.horizontal(|ui| {
-            let color = if r.category == "game" { th.game } else { th.app };
-            ui.add_sized([170.0, 20.0], egui::Label::new(RichText::new(&r.name).color(th.text)).truncate());
-            let w = (ui.available_width() - 80.0).max(40.0);
-            bar(ui, th, r.seconds as f32 / max as f32, color, w, 10.0);
-            ui.add_sized([70.0, 20.0], egui::Label::new(RichText::new(fmt_dur(r.seconds)).color(th.muted)));
+fn token_group_label(ui: &mut Ui, th: &Theme, title: &str) {
+    ui.label(RichText::new(title).font(fid(th, 10.0)).strong().color(with_alpha(th.muted, 0.85)));
+    ui.add_space(2.0);
+}
+
+fn token_tile(ui: &mut Ui, th: &Theme, label: &str, color: &mut Color32) -> Option<String> {
+    let mut copied = None;
+    let hx = format!("#{:02X}{:02X}{:02X}", color.r(), color.g(), color.b());
+    let r = Rounding::same((th.control_rounding() * 0.85).max(5.0));
+
+    let frame = egui::Frame::none()
+        .fill(th.cell())
+        .rounding(r)
+        .stroke(Stroke::new(1.0_f32, with_alpha(th.border(), 0.9)))
+        .inner_margin(Margin::symmetric(8.0, 6.0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                // Compact square color swatch with clear border even on pure black/white
+                ui.scope(|ui| {
+                    ui.spacing_mut().interact_size = vec2(26.0, 24.0);
+                    let resp = ui.color_edit_button_srgba(color);
+                    ui.painter().rect_stroke(
+                        resp.rect,
+                        Rounding::same(5.0),
+                        Stroke::new(1.0_f32, with_alpha(th.text, 0.22)),
+                    );
+                });
+
+                // Painter-drawn label + monospace hex: never wraps or explodes row height
+                let rem_w = ui.available_width().max(36.0);
+                let (tr, tresp) = ui.allocate_exact_size(vec2(rem_w, 30.0), Sense::click());
+                let tresp = tresp
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(format!("{label}: {hx}\nClick to copy hex"));
+
+                let p = ui.painter_at(tr);
+                p.text(
+                    pos2(tr.left(), tr.top() + 8.5),
+                    Align2::LEFT_CENTER,
+                    label,
+                    fid(th, 12.0),
+                    if tresp.hovered() { th.accent } else { th.text },
+                );
+                p.text(
+                    pos2(tr.left(), tr.top() + 22.5),
+                    Align2::LEFT_CENTER,
+                    &hx,
+                    FontId::monospace((10.0 * th.font_scale).max(8.5)),
+                    if tresp.hovered() { th.text } else { th.muted },
+                );
+
+                if tresp.clicked() {
+                    ui.ctx().output_mut(|o| o.copied_text = hx.clone());
+                    copied = Some(format!("Copied {label} ({hx})"));
+                }
+            });
         });
-    }
-}
 
-fn color_row(ui: &mut Ui, label: &str, color: &mut Color32) {
-    ui.label(label);
-    ui.color_edit_button_srgba(color);
-}
-
-fn random_theme(current: &Theme) -> Theme {
-    use egui::ecolor::Hsva;
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(1_234_567);
-    let h = (nanos % 1000) as f32 / 1000.0;
-    let c = |h: f32, s: f32, v: f32| {
-        let [r, g, b] = Hsva::new(h.rem_euclid(1.0), s, v, 1.0).to_srgb();
-        Color32::from_rgb(r, g, b)
-    };
-    Theme {
-        name: "Surprise".to_string(),
-        bg: c(h, 0.45, 0.09),
-        side: c(h, 0.5, 0.06),
-        card: c(h, 0.4, 0.14),
-        text: c(h, 0.08, 0.96),
-        muted: c(h, 0.18, 0.68),
-        accent: c(h, 0.75, 1.0),
-        game: c(h + 0.08, 0.7, 1.0),
-        app: c(h + 0.5, 0.6, 0.95),
-        rounding: current.rounding,
-        font_scale: current.font_scale,
-        compact: current.compact,
+    if frame.response.hovered() {
+        ui.painter().rect_stroke(
+            frame.response.rect,
+            r,
+            Stroke::new(1.0_f32, with_alpha(*color, 0.72)),
+        );
     }
+    copied
 }

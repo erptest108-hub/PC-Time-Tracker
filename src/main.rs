@@ -8,6 +8,7 @@ mod detect;
 mod library;
 mod fx;
 mod overlay;
+mod perf;
 mod media;
 mod system;
 mod theme;
@@ -31,6 +32,7 @@ fn data_dir() -> PathBuf {
 }
 
 fn main() -> eframe::Result {
+    crate::perf::start_watchdog();
     // Only one copy may run; a second launch just brings the first one to the front.
     if !system::acquire_single_instance() {
         system::show_main_window();

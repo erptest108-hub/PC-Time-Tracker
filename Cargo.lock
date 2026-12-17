@@ -2366,7 +2366,7 @@ dependencies = [
 
 [[package]]
 name = "pc-time-tracker"
-version = "1.5.1"
+version = "1.7.4"
 dependencies = [
  "chrono",
  "eframe",

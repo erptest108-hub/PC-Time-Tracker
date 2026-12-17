@@ -1,9 +1,9 @@
 //! Media & artwork engine: app emblem rendering, Windows .exe icon extraction,
-//! dominant color extraction, JPEG cover compression, and multi-source online
-//! PC game cover discovery (SteamGridDB + Epic Games Store + Wikipedia + Steam CDN).
+//! dominant color extraction, JPEG cover compression, local Steam/Epic manifest
+//! discovery, and multi-source online PC game cover discovery.
 
 use eframe::egui::{self, pos2, Color32, Pos2, Shape, Stroke};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -11,15 +11,27 @@ use std::process::Command;
 use std::sync::Mutex;
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
-const USER_AGENT: &str = "PCTimeTracker/1.5.1 (Windows Desktop Game Library)";
+const USER_AGENT: &str = "PCTimeTracker/1.6.0 (Windows Desktop Game Library)";
 
 static COLOR_CACHE: Mutex<Option<HashMap<PathBuf, Color32>>> = Mutex::new(None);
+/// Failed decodes, with the time they failed. A failed cover is retried after 5 seconds, so a cover
+/// that was still being written is picked up later instead of never.
+static COLOR_FAILED: Mutex<Option<HashMap<PathBuf, std::time::Instant>>> = Mutex::new(None);
+static COLOR_PENDING: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
 
 #[derive(Clone, Debug)]
 pub struct CoverCandidate {
     pub source: String,
     pub label: String,
     pub url: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct DiscoveredGame {
+    pub title: String,
+    pub exe_path: String,
+    pub source: String,
+    pub steam_appid: Option<String>,
 }
 
 pub fn media_dir(data_dir: &Path) -> PathBuf {
@@ -56,7 +68,6 @@ pub fn uri(path: &Path) -> String {
     format!("file://{}", path.to_string_lossy().replace('\\', "/"))
 }
 
-/// Decodes any image from its magic bytes and saves a compact JPEG, returning (width, height).
 pub fn save_optimized_jpeg_dims(src: &Path, dst: &Path, max_w: u32, max_h: u32, quality: u8) -> Result<(u32, u32), String> {
     let bytes = fs::read(src).map_err(|e| format!("Read error: {e}"))?;
     if bytes.len() < 128 {
@@ -87,7 +98,6 @@ pub fn import_cover(src: &Path, data_dir: &Path, id: i64) -> Result<PathBuf, Str
     Ok(out)
 }
 
-/// Renders a crisp 64x64 RGBA window/taskbar icon matching the PC Time Tracker chronometer emblem.
 pub fn window_icon() -> egui::IconData {
     for candidate in ["logo.png", "icon.png", "assets/logo.png", "assets/icon.png"] {
         let p = Path::new(candidate);
@@ -195,15 +205,67 @@ pub fn invalidate_color(path: &Path) {
             map.remove(path);
         }
     }
-}
-
-pub fn dominant_color(path: &Path) -> Option<Color32> {
-    if let Ok(mut guard) = COLOR_CACHE.lock() {
-        let map = guard.get_or_insert_with(HashMap::new);
-        if let Some(&c) = map.get(path) {
-            return Some(c);
+    if let Ok(mut guard) = COLOR_FAILED.lock() {
+        if let Some(map) = guard.as_mut() {
+            map.remove(path);
         }
     }
+}
+
+/// Never decodes on the UI thread. Returns the cached colour, or starts a background decode and
+/// returns None until it is ready (callers fall back to the accent colour). At most four decodes
+/// run at once.
+pub fn dominant_color(path: &Path) -> Option<Color32> {
+    if let Ok(guard) = COLOR_CACHE.lock() {
+        if let Some(c) = guard.as_ref().and_then(|m| m.get(path)) {
+            return Some(*c);
+        }
+    }
+    if let Ok(guard) = COLOR_FAILED.lock() {
+        let recently_failed = guard
+            .as_ref()
+            .and_then(|m| m.get(path))
+            .map(|t| t.elapsed() < std::time::Duration::from_secs(5))
+            .unwrap_or(false);
+        if recently_failed {
+            return None;
+        }
+    }
+    {
+        let Ok(mut pending) = COLOR_PENDING.lock() else {
+            return None;
+        };
+        let set = pending.get_or_insert_with(HashSet::new);
+        if set.contains(path) || set.len() >= 4 {
+            return None;
+        }
+        set.insert(path.to_path_buf());
+    }
+    let owned = path.to_path_buf();
+    std::thread::spawn(move || {
+        match compute_dominant(&owned) {
+            Some(c) => {
+                if let Ok(mut guard) = COLOR_CACHE.lock() {
+                    guard.get_or_insert_with(HashMap::new).insert(owned.clone(), c);
+                }
+            }
+            None => {
+                if let Ok(mut guard) = COLOR_FAILED.lock() {
+                    guard.get_or_insert_with(HashMap::new).insert(owned.clone(), std::time::Instant::now());
+                }
+            }
+        }
+        if let Ok(mut pending) = COLOR_PENDING.lock() {
+            if let Some(set) = pending.as_mut() {
+                set.remove(&owned);
+            }
+        }
+    });
+    None
+}
+
+/// Decodes a small copy of the picture and averages its saturated pixels. Runs off the UI thread.
+fn compute_dominant(path: &Path) -> Option<Color32> {
     let bytes = fs::read(path).ok()?;
     let img = image::load_from_memory(&bytes).ok()?.thumbnail(32, 32).to_rgb8();
     let (mut r_sum, mut g_sum, mut b_sum, mut weight_sum) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
@@ -224,15 +286,11 @@ pub fn dominant_color(path: &Path) -> Option<Color32> {
     if weight_sum <= 0.01 {
         return None;
     }
-    let col = Color32::from_rgb(
+    Some(Color32::from_rgb(
         (r_sum / weight_sum).clamp(40.0, 250.0) as u8,
         (g_sum / weight_sum).clamp(40.0, 250.0) as u8,
         (b_sum / weight_sum).clamp(40.0, 250.0) as u8,
-    );
-    if let Ok(mut guard) = COLOR_CACHE.lock() {
-        guard.get_or_insert_with(HashMap::new).insert(path.to_path_buf(), col);
-    }
-    Some(col)
+    ))
 }
 
 pub fn extract_icon(exe: &Path, out: &Path) -> Result<String, String> {
@@ -257,6 +315,193 @@ pub fn extract_icon(exe: &Path, out: &Path) -> Result<String, String> {
         Err("No icon".to_string())
     }
 }
+
+// ------------------------------------------------------------ Local Store Discovery (Steam & Epic)
+
+fn extract_vdf_value(text: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix(&needle) {
+            let rest = rest.trim_start();
+            if let Some(val_part) = rest.strip_prefix('"') {
+                if let Some(end) = val_part.find('"') {
+                    return Some(val_part[..end].replace("\\\\", "\\"));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_primary_exe(dir: &Path) -> Option<PathBuf> {
+    if !dir.exists() {
+        return None;
+    }
+    let skip = ["unins", "crash", "redist", "setup", "dxsetup", "vc_redist", "dotnet", "installer", "cleanup"];
+    let mut candidates: Vec<(u64, bool, PathBuf)> = Vec::new();
+
+    let mut dirs_to_scan = vec![dir.to_path_buf()];
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                dirs_to_scan.push(p);
+            }
+        }
+    }
+
+    for scan_dir in dirs_to_scan {
+        let Ok(entries) = fs::read_dir(&scan_dir) else { continue };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+            if ext != "exe" {
+                continue;
+            }
+            let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_lowercase();
+            if skip.iter().any(|s| fname.contains(s)) {
+                continue;
+            }
+            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            let is_launcher = fname.contains("launcher") || fname.contains("bootstrap");
+            candidates.push((size, !is_launcher, p));
+        }
+    }
+
+    // Prefer non-launcher main game binaries, then largest executable size
+    candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+    candidates.into_iter().next().map(|(_, _, p)| p)
+}
+
+/// Scans local Steam and Epic Games manifests to discover installed PC games automatically.
+pub fn discover_installed_games() -> Vec<DiscoveredGame> {
+    let mut found = Vec::new();
+    let mut seen_exes = HashSet::new();
+
+    // 1. Steam libraryfolders.vdf + appmanifest_*.acf
+    let mut steam_roots = vec![
+        PathBuf::from(r"C:\Program Files (x86)\Steam"),
+        PathBuf::from(r"C:\Program Files\Steam"),
+        PathBuf::from(r"D:\Steam"),
+        PathBuf::from(r"D:\SteamLibrary"),
+        PathBuf::from(r"E:\SteamLibrary"),
+    ];
+    if let Ok(out) = Command::new("reg")
+        .args(["query", r"HKCU\Software\Valve\Steam", "/v", "SteamPath"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        for line in stdout.lines() {
+            if line.contains("SteamPath") {
+                if let Some(idx) = line.find("REG_SZ") {
+                    let raw_p = line[idx + 6..].trim().replace('/', "\\");
+                    if !raw_p.is_empty() {
+                        steam_roots.insert(0, PathBuf::from(raw_p));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut libraries: Vec<PathBuf> = Vec::new();
+    for root in &steam_roots {
+        let vdf = root.join("steamapps").join("libraryfolders.vdf");
+        if vdf.exists() {
+            if !libraries.contains(root) {
+                libraries.push(root.clone());
+            }
+            if let Ok(txt) = fs::read_to_string(&vdf) {
+                for line in txt.lines() {
+                    let trimmed = line.trim();
+                    if let Some(rest) = trimmed.strip_prefix("\"path\"") {
+                        let rest = rest.trim_start();
+                        if let Some(val) = rest.strip_prefix('"') {
+                            if let Some(end) = val.find('"') {
+                                let lib = PathBuf::from(val[..end].replace("\\\\", "\\"));
+                                if lib.exists() && !libraries.contains(&lib) {
+                                    libraries.push(lib);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for lib in libraries {
+        let steamapps = lib.join("steamapps");
+        let Ok(entries) = fs::read_dir(&steamapps) else { continue };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if !fname.starts_with("appmanifest_") || !fname.ends_with(".acf") {
+                continue;
+            }
+            let Ok(acf) = fs::read_to_string(&p) else { continue };
+            let Some(appid) = extract_vdf_value(&acf, "appid") else { continue };
+            let Some(name) = extract_vdf_value(&acf, "name") else { continue };
+            let Some(installdir) = extract_vdf_value(&acf, "installdir") else { continue };
+            if appid == "228980" || name.contains("Steamworks Common") {
+                continue;
+            }
+            let game_dir = steamapps.join("common").join(&installdir);
+            if let Some(exe) = find_primary_exe(&game_dir) {
+                let exe_str = exe.to_string_lossy().to_string();
+                let key = exe_str.to_lowercase();
+                if seen_exes.insert(key) {
+                    found.push(DiscoveredGame {
+                        title: name,
+                        exe_path: exe_str,
+                        source: "Steam".to_string(),
+                        steam_appid: Some(appid),
+                    });
+                }
+            }
+        }
+    }
+
+    // 2. Epic Games Launcher .item manifests
+    let epic_dir = PathBuf::from(r"C:\ProgramData\Epic\EpicGamesLauncher\Data\Manifests");
+    if let Ok(entries) = fs::read_dir(&epic_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) != Some("item") {
+                continue;
+            }
+            let Ok(txt) = fs::read_to_string(&p) else { continue };
+            if txt.contains("\"engines\"") || txt.contains("\"plugins\"") {
+                continue;
+            }
+            let title = extract_json_strings(&txt, "DisplayName", 1).into_iter().next();
+            let loc = extract_json_strings(&txt, "InstallLocation", 1).into_iter().next();
+            let launch_exe = extract_json_strings(&txt, "LaunchExecutable", 1).into_iter().next();
+            if let (Some(title), Some(loc), Some(launch_exe)) = (title, loc, launch_exe) {
+                let exe = PathBuf::from(&loc).join(&launch_exe);
+                if exe.exists() {
+                    let exe_str = exe.to_string_lossy().to_string();
+                    if seen_exes.insert(exe_str.to_lowercase()) {
+                        found.push(DiscoveredGame {
+                            title,
+                            exe_path: exe_str,
+                            source: "Epic".to_string(),
+                            steam_appid: None,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    found
+}
+
+// ------------------------------------------------------------ Network & Cover Discovery
 
 fn curl_get(url: &str, bearer: Option<&str>) -> Result<String, String> {
     let mut cmd = Command::new("curl.exe");
@@ -287,8 +532,6 @@ fn url_encode(s: &str) -> String {
     out
 }
 
-/// Cleans executable, shipping binary, and launcher names into clean game titles
-/// (e.g. "SilverPalaceGlobalLauncher.exe" -> "Silver Palace", "WutheringWaves.exe" -> "Wuthering Waves").
 pub fn clean_search_term(raw: &str) -> String {
     let mut s = raw.trim().to_string();
     if s.to_lowercase().ends_with(".exe") {
@@ -301,7 +544,6 @@ pub fn clean_search_term(raw: &str) -> String {
     }
     s = s.replace(['_', '-'], " ");
 
-    // Split CamelCase before stripping trailing launcher words
     let mut spaced = String::with_capacity(s.len() + 8);
     let chars: Vec<char> = s.chars().collect();
     for (i, &ch) in chars.iter().enumerate() {
@@ -408,13 +650,11 @@ fn push_unique(list: &mut Vec<CoverCandidate>, cand: CoverCandidate) {
     }
 }
 
-/// Searches SteamGridDB + Epic Games Store (Vertical OfferImageTall) + Wikipedia Game Key Art + Steam Store CDN.
 pub fn search_covers(raw_term: &str, sgdb_key: &str) -> Result<Vec<CoverCandidate>, String> {
     let term = clean_search_term(raw_term);
     let q = url_encode(&term);
     let mut candidates = Vec::new();
 
-    // 1. SteamGridDB (Vertical 600x900 grids when user supplies an API key)
     if !sgdb_key.trim().is_empty() {
         let search_url = format!("https://www.steamgriddb.com/api/v2/search/autocomplete/{q}");
         if let Ok(body) = curl_get(&search_url, Some(sgdb_key)) {
@@ -438,7 +678,6 @@ pub fn search_covers(raw_term: &str, sgdb_key: &str) -> Result<Vec<CoverCandidat
         }
     }
 
-    // 2. Epic Games Store GraphQL Catalog (Keyless official 1200x1600 vertical OfferImageTall)
     let egs_query = format!(
         "{{Catalog{{searchStore(keywords:\"{}\",category:\"games/edition/base|bundles/games\",count:4,country:\"US\",locale:\"en-US\"){{elements{{title keyImages{{type url}}}}}}}}}}",
         term.replace('"', "")
@@ -455,7 +694,6 @@ pub fn search_covers(raw_term: &str, sgdb_key: &str) -> Result<Vec<CoverCandidat
             let slice_end = ebody[after_title..].find("\"title\":\"").map(|p| after_title + p).unwrap_or(ebody.len());
             let block = &ebody[after_title..slice_end];
             if title_matches(&term, &title) {
-                // Prioritize vertical OfferImageTall first
                 let mut k_idx = 0;
                 while let Some(kp) = block[k_idx..].find("\"type\":\"") {
                     let type_start = k_idx + kp + 8;
@@ -487,7 +725,6 @@ pub fn search_covers(raw_term: &str, sgdb_key: &str) -> Result<Vec<CoverCandidat
         }
     }
 
-    // 3. Steam Store Search -> Verified 600x900 Vertical Capsules + Store Banners
     let steam_search = format!("https://store.steampowered.com/api/storesearch/?term={q}&l=english&cc=US");
     if let Ok(sbody) = curl_get(&steam_search, None) {
         let mut idx = 0;
@@ -536,7 +773,6 @@ pub fn search_covers(raw_term: &str, sgdb_key: &str) -> Result<Vec<CoverCandidat
         }
     }
 
-    // 4. Wikipedia Official Game Infobox Key Art (Covers brand-new & standalone PC games like Silver Palace)
     let wiki_search = format!(
         "https://en.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch={}%20video%20game&gsrlimit=4&prop=pageimages&piprop=original%7Cthumbnail&pithumbsize=900&format=json",
         q
@@ -578,7 +814,6 @@ pub fn search_covers(raw_term: &str, sgdb_key: &str) -> Result<Vec<CoverCandidat
     }
 }
 
-/// Downloads a specific cover URL, validates it via magic bytes, and compresses it to <=600x900 JPEG.
 pub fn download_cover_url(url: &str, out: &Path) -> Result<String, String> {
     let tmp = out.with_extension("dl");
     let status = Command::new("curl.exe")
@@ -598,7 +833,6 @@ pub fn download_cover_url(url: &str, out: &Path) -> Result<String, String> {
     Ok("online artwork".to_string())
 }
 
-/// One-click best-match downloader: prioritizes true vertical (height > width) game covers first.
 pub fn find_cover(term: &str, out: &Path, sgdb_key: &str) -> Result<String, String> {
     let list = search_covers(term, sgdb_key)?;
     let fallback_tmp = out.with_extension("fb.jpg");
@@ -620,12 +854,10 @@ pub fn find_cover(term: &str, out: &Path, sgdb_key: &str) -> Result<String, Stri
         }
         if let Ok((w, h)) = save_optimized_jpeg_dims(&probe, out, 600, 900, 88) {
             let _ = fs::remove_file(&probe);
-            // Ideal vertical poster (height >= width) -> accept immediately!
             if h >= w && h >= 280 {
                 let _ = fs::remove_file(&fallback_tmp);
                 return Ok(item.source);
             }
-            // Otherwise keep the first valid banner/square image as backup if no portrait exists
             if fallback_source.is_none() && w >= 280 {
                 let _ = fs::copy(out, &fallback_tmp);
                 fallback_source = Some(item.source);

@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.7.0
+### Fixed
+- Tabs (Games, Apps and others) froze when opened. Chameleon colours decoded every cover on the UI
+  thread, every frame, and failed decodes were retried every frame. Colours are now computed in the
+  background, cached, and failures are retried after 5 seconds.
+- Scanning Steam and Epic installs froze the window while it searched. It runs in the background now.
+- Choosing a cover picture or a wallpaper froze the window while the picture was resized. Both run in the background now.
+- Finding a launcher froze the window while it searched folders. It runs in the background now.
+- Release builds used a size-optimised setting that made image decoding several times slower. Speed is optimised now.
+### Added
+- Slow-frame log: any part of the screen that takes over 150 ms is written to
+  %APPDATA%\PCTimeTracker\slow_frames.log, naming the part. Send this file with a freeze report.
+
+## 1.6.0
 ## 1.5.0
 ### Added
 - Overlay pill: a small always-on-top pill with a daily-goal ring, the running game and its live timer.

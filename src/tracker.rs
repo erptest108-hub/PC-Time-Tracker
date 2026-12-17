@@ -1,6 +1,6 @@
 //! Background thread: once per second it asks Windows which window is in front,
-//! checks keyboard/mouse + XInput gamepad activity, and records time, game sessions
-//! and hourly activity. Data is flushed every 30 seconds and on exit.
+//! checks keyboard/mouse + XInput gamepad activity, captures sanitized window-title
+//! contexts (browser sites / IDE projects), and records time, game sessions, and hourly activity.
 
 use chrono::{Local, Timelike};
 use eframe::egui;
@@ -22,33 +22,29 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::Input::XboxController::{XInputGetState, XINPUT_STATE, XUSER_MAX_COUNT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, MessageBoxW, MB_ICONWARNING, MB_OK,
-    MB_SETFOREGROUND, MB_TOPMOST,
+    GetForegroundWindow, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, MessageBoxW,
+    MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_TOPMOST,
 };
 
 use crate::db::Db;
 use crate::detect::{clean_stem, exe_key, is_system_exe};
 
-/// A program with no foreground time for this long counts as closed (a new run is a new session).
 pub const SESSION_GRACE_SECS: i64 = 300;
-/// Ignore ultra-short launcher splash screens under 8 seconds before creating a DB session.
 const MIN_COMMIT_SECS: i64 = 3;
 
-/// The program being played/used right now, shown as "Running" in the UI.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LiveSession {
     pub key: String,
     pub start: i64,
 }
 
-/// State shared between the tracker thread, the UI and the tray menu.
 pub struct TrackerState {
     pub paused: AtomicBool,
     pub quit: AtomicBool,
     pub flushed: AtomicBool,
     pub idle_threshold_secs: AtomicU64,
-    pub game_limit_secs: AtomicU64,  // 0 = no limit
-    pub total_limit_secs: AtomicU64, // 0 = no limit
+    pub game_limit_secs: AtomicU64,
+    pub total_limit_secs: AtomicU64,
     pub limit_popup: AtomicBool,
     pub current: Mutex<String>,
     pub live: Mutex<Option<LiveSession>>,
@@ -73,7 +69,6 @@ impl TrackerState {
         }
     }
 
-    /// Combines Win32 keyboard/mouse idle time with XInput controller packet changes.
     pub fn effective_idle_secs(&self) -> u64 {
         let kb_mouse = kb_mouse_idle_seconds();
         let now_ms = unsafe { GetTickCount64() };
@@ -121,7 +116,63 @@ struct Sess {
 
 struct Snapshot {
     path: String,
+    title: String,
     fullscreen: bool,
+}
+
+fn clean_context_title(exe: &str, raw_title: &str) -> String {
+    let mut t = raw_title.trim().to_string();
+    if t.is_empty() {
+        return String::new();
+    }
+    let suffixes = [
+        " - Google Chrome",
+        " - Brave",
+        " - Microsoft\u{200b} Edge",
+        " - Microsoft Edge",
+        " — Mozilla Firefox",
+        " - Mozilla Firefox",
+        " - Opera",
+        " - Vivaldi",
+        " - Visual Studio Code",
+        " - Cursor",
+        " - Discord",
+    ];
+    for suf in suffixes {
+        if let Some(stripped) = t.strip_suffix(suf) {
+            t = stripped.trim().to_string();
+            break;
+        }
+    }
+    // Strip notification count prefix like "(3) YouTube"
+    if t.starts_with('(') {
+        if let Some(close) = t.find(") ") {
+            if t[1..close].chars().all(|c| c.is_ascii_digit()) {
+                t = t[close + 2..].trim().to_string();
+            }
+        }
+    }
+
+    let browsers = ["chrome.exe", "msedge.exe", "brave.exe", "firefox.exe", "opera.exe", "vivaldi.exe"];
+    if browsers.contains(&exe) {
+        // Take the site/app suffix after the last " - " or " | " (e.g. "Pull Requests - GitHub" -> "GitHub")
+        if let Some((_, site)) = t.rsplit_once(" - ") {
+            let s = site.trim();
+            if !s.is_empty() && s.len() <= 42 {
+                t = s.to_string();
+            }
+        } else if let Some((_, site)) = t.rsplit_once(" | ") {
+            let s = site.trim();
+            if !s.is_empty() && s.len() <= 42 {
+                t = s.to_string();
+            }
+        }
+    }
+
+    if t.chars().count() > 54 {
+        t = format!("{}…", t.chars().take(53).collect::<String>());
+    }
+    t
 }
 
 pub fn spawn(db_path: PathBuf, state: Arc<TrackerState>, ctx: egui::Context) {
@@ -135,8 +186,9 @@ pub fn spawn(db_path: PathBuf, state: Arc<TrackerState>, ctx: egui::Context) {
         };
 
         let mut usage: HashMap<(String, String), Usage> = HashMap::new(); // (day, key)
+        let mut contexts: HashMap<(String, String, String, String), i64> = HashMap::new(); // (day, exe, path, title) -> secs
         let mut hours: HashMap<(String, u32), i64> = HashMap::new();
-        let mut sessions: HashMap<String, Sess> = HashMap::new(); // key -> open session
+        let mut sessions: HashMap<String, Sess> = HashMap::new();
         let mut ignored: HashSet<String> = db.ignored_keys().into_iter().collect();
         let mut alerted = (String::new(), String::new());
         let mut ticks = 0u32;
@@ -147,7 +199,7 @@ pub fn spawn(db_path: PathBuf, state: Arc<TrackerState>, ctx: egui::Context) {
             thread::sleep(Duration::from_secs(1));
 
             if state.quit.load(Ordering::Relaxed) {
-                flush(&db, &mut usage, &mut hours, &mut sessions, true);
+                flush(&db, &mut usage, &mut contexts, &mut hours, &mut sessions, true);
                 state.flushed.store(true, Ordering::Relaxed);
                 return;
             }
@@ -180,6 +232,13 @@ pub fn spawn(db_path: PathBuf, state: Arc<TrackerState>, ctx: egui::Context) {
                     u.fullscreen |= snap.fullscreen;
                     *hours.entry((day.clone(), now.hour())).or_insert(0) += 1;
 
+                    let ctx_title = clean_context_title(&exe, &snap.title);
+                    if !ctx_title.is_empty() {
+                        *contexts
+                            .entry((day.clone(), exe.clone(), snap.path.clone(), ctx_title))
+                            .or_insert(0) += 1;
+                    }
+
                     let s = sessions.entry(key.clone()).or_insert_with(|| Sess {
                         path: snap.path.clone(),
                         exe: exe.clone(),
@@ -209,7 +268,7 @@ pub fn spawn(db_path: PathBuf, state: Arc<TrackerState>, ctx: egui::Context) {
 
             ticks += 1;
             if ticks >= 30 {
-                flush(&db, &mut usage, &mut hours, &mut sessions, false);
+                flush(&db, &mut usage, &mut contexts, &mut hours, &mut sessions, false);
                 ignored = db.ignored_keys().into_iter().collect();
                 check_limits(&db, &state, &day, &mut alerted, false);
                 ticks = 0;
@@ -222,11 +281,12 @@ pub fn spawn(db_path: PathBuf, state: Arc<TrackerState>, ctx: egui::Context) {
 fn flush(
     db: &Db,
     usage: &mut HashMap<(String, String), Usage>,
+    contexts: &mut HashMap<(String, String, String, String), i64>,
     hours: &mut HashMap<(String, u32), i64>,
     sessions: &mut HashMap<String, Sess>,
     force: bool,
 ) {
-    if usage.is_empty() && hours.is_empty() && sessions.is_empty() {
+    if usage.is_empty() && contexts.is_empty() && hours.is_empty() && sessions.is_empty() {
         return;
     }
     let now = Local::now().timestamp();
@@ -237,6 +297,11 @@ fn flush(
                 let _ = db.mark_suggested(id);
             }
             let _ = db.add_usage(&day, id, u.secs);
+        }
+    }
+    for ((day, exe, path, title), secs) in contexts.drain() {
+        if let Ok(id) = db.ensure_app(&exe, &path) {
+            let _ = db.add_context(&day, id, &title, secs);
         }
     }
     for ((day, hour), secs) in hours.drain() {
@@ -260,7 +325,6 @@ fn flush(
     sessions.retain(|_, s| now - s.last <= SESSION_GRACE_SECS);
 }
 
-/// Pops up a native Windows message box once per day when a daily limit is passed.
 fn check_limits(db: &Db, st: &TrackerState, day: &str, alerted: &mut (String, String), silent: bool) {
     let (games, total) = db.day_split(day);
     let popup_on = st.limit_popup.load(Ordering::Relaxed);
@@ -288,7 +352,6 @@ pub(crate) fn popup(title: &str, body: &str) {
     });
 }
 
-/// Seconds since the last keyboard/mouse input.
 pub fn kb_mouse_idle_seconds() -> u64 {
     unsafe {
         let mut info: LASTINPUTINFO = std::mem::zeroed();
@@ -301,7 +364,6 @@ pub fn kb_mouse_idle_seconds() -> u64 {
     }
 }
 
-/// The program in the foreground right now (None for desktop/lock screen/etc).
 fn foreground() -> Option<Snapshot> {
     unsafe {
         let hwnd = GetForegroundWindow();
@@ -314,7 +376,14 @@ fn foreground() -> Option<Snapshot> {
             return None;
         }
         let path = process_path(pid)?;
-        Some(Snapshot { path, fullscreen: is_fullscreen(hwnd) })
+        let mut tbuf = [0u16; 512];
+        let tlen = GetWindowTextW(hwnd, &mut tbuf);
+        let title = if tlen > 0 {
+            String::from_utf16_lossy(&tbuf[..tlen as usize])
+        } else {
+            String::new()
+        };
+        Some(Snapshot { path, title, fullscreen: is_fullscreen(hwnd) })
     }
 }
 
@@ -327,7 +396,6 @@ unsafe fn process_path(pid: u32) -> Option<String> {
     ok.then(|| String::from_utf16_lossy(&buf[..len as usize]))
 }
 
-/// True when the window covers its whole monitor - the usual sign of a game.
 unsafe fn is_fullscreen(hwnd: HWND) -> bool {
     let mut rect: RECT = std::mem::zeroed();
     if GetWindowRect(hwnd, &mut rect).is_err() {
