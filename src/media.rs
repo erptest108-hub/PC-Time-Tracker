@@ -21,6 +21,7 @@ static COLOR_PENDING: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
 
 #[derive(Clone, Debug)]
 pub struct CoverCandidate {
+    #[allow(dead_code)]
     pub source: String,
     pub label: String,
     pub url: String,
@@ -30,6 +31,7 @@ pub struct CoverCandidate {
 pub struct DiscoveredGame {
     pub title: String,
     pub exe_path: String,
+    #[allow(dead_code)]
     pub source: String,
     pub steam_appid: Option<String>,
 }
@@ -98,6 +100,7 @@ pub fn import_cover(src: &Path, data_dir: &Path, id: i64) -> Result<PathBuf, Str
     Ok(out)
 }
 
+#[allow(dead_code)]
 pub fn window_icon() -> egui::IconData {
     for candidate in ["logo.png", "icon.png", "assets/logo.png", "assets/icon.png"] {
         let p = Path::new(candidate);

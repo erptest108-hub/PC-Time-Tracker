@@ -96,6 +96,8 @@ pub(crate) enum Tab {
     Overview,
     Games,
     Apps,
+    Social,
+    Chat,
     History,
     Insights,
     Appearance,
@@ -104,7 +106,7 @@ pub(crate) enum Tab {
 }
 
 impl Tab {
-    const MAIN: [Tab; 3] = [Tab::Overview, Tab::Games, Tab::Apps];
+    const MAIN: [Tab; 5] = [Tab::Overview, Tab::Games, Tab::Apps, Tab::Social, Tab::Chat];
     const ANALYTICS: [Tab; 2] = [Tab::History, Tab::Insights];
     const SYSTEM: [Tab; 3] = [Tab::Appearance, Tab::Overlay, Tab::Settings];
 
@@ -113,6 +115,8 @@ impl Tab {
             Tab::Overview => "Overview",
             Tab::Games => "Games",
             Tab::Apps => "Apps",
+            Tab::Social => "Friends",
+            Tab::Chat => "Chat",
             Tab::History => "History",
             Tab::Insights => "Insights",
             Tab::Appearance => "Appearance",
@@ -126,6 +130,8 @@ impl Tab {
             Tab::Overview => "Live activity summary, trends, and daily limits",
             Tab::Games => "Your game library, playtime cards, and launch controls",
             Tab::Apps => "Desktop software usage and categorization",
+            Tab::Social => "Online presence, friends, privacy controls, and synced notes",
+            Tab::Chat => "Direct messages, group chats, reactions, and shared stats cards",
             Tab::History => "Day-by-day calendar heatmap and session breakdown",
             Tab::Insights => "Habits, streaks, peak hours, and top programs",
             Tab::Appearance => "Presets, surface materials, tokens, and visual effects",
@@ -139,6 +145,8 @@ impl Tab {
             Tab::Overview => Icon::Overview,
             Tab::Games => Icon::Games,
             Tab::Apps => Icon::Apps,
+            Tab::Social => Icon::Friends,
+            Tab::Chat => Icon::Chat,
             Tab::History => Icon::History,
             Tab::Insights => Icon::Insights,
             Tab::Appearance => Icon::Appearance,
@@ -352,13 +360,13 @@ impl App {
     fn sidebar(&mut self, ctx: &egui::Context) {
         let th = self.theme.clone();
         let has_backdrop = crate::fx::has_custom_backdrop(&self.lib.fx);
-        let side_fill = th.side_fill(has_backdrop);
+        let side_fill = crate::ui_kit::rail_fill(&th, has_backdrop);
         let mut next_tab: Option<Tab> = None;
 
         egui::SidePanel::left("nav")
-            .exact_width(236.0)
+            .exact_width(if ctx.screen_rect().width() < 1040.0 { 204.0 } else { 228.0 })
             .resizable(false)
-            .frame(egui::Frame::none().fill(side_fill).inner_margin(Margin::symmetric(14.0, 16.0)))
+            .frame(egui::Frame::none().fill(side_fill).inner_margin(Margin::symmetric(12.0, 11.0)))
             .show(ctx, |ui| {
                 // Brand mark
                 let time = ui.input(|i| i.time) as f32;
@@ -382,7 +390,7 @@ impl App {
                         });
                     });
                 });
-                ui.add_space(12.0);
+                ui.add_space(8.0);
 
                 // Quick Jump pill (Ctrl+K)
                 let (sr, sresp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
@@ -402,35 +410,45 @@ impl App {
                 if sresp.clicked() {
                     Self::open_quick_switcher(ctx);
                 }
-                ui.add_space(14.0);
+                ui.add_space(9.0);
 
-                // Grouped navigation
-                let groups: [(&str, &[Tab]); 3] = [
-                    ("LIBRARY", &Tab::MAIN),
-                    ("ANALYTICS", &Tab::ANALYTICS),
-                    ("WORKSPACE", &Tab::SYSTEM),
-                ];
-                let mut idx = 0usize;
-                ui.spacing_mut().item_spacing.y = 3.0;
-                for (heading, items) in groups {
-                    ui.horizontal(|ui| {
-                        ui.add_space(10.0);
-                        ui.label(RichText::new(heading).font(fid(&th, 10.0)).strong().color(with_alpha(th.muted, 0.78)));
-                    });
-                    ui.add_space(2.0);
-                    for &tab in items {
-                        let count = match tab {
-                            Tab::Games => Some(self.rows.iter().filter(|r| r.category == "game" && r.seconds > 0).count()),
-                            Tab::Apps => Some(self.rows.iter().filter(|r| r.category == "app" && r.seconds > 0).count()),
-                            _ => None,
-                        };
-                        if sidebar_nav_item(ui, &th, idx, tab, self.tab == tab, count) {
-                            next_tab = Some(tab);
+                // Grouped navigation (scrolls gracefully on short viewports so footer card never clips)
+                let footer_reserve = if self.cfg.total_limit_min > 0 { 188.0_f32 } else { 174.0_f32 };
+                let nav_max_h = (ui.available_height() - footer_reserve).max(96.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("sidebar_nav_scroll")
+                    .max_height(nav_max_h)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        let groups: [(&str, &[Tab]); 3] = [
+                            ("LIBRARY", &Tab::MAIN),
+                            ("ANALYTICS", &Tab::ANALYTICS),
+                            ("WORKSPACE", &Tab::SYSTEM),
+                        ];
+                        let mut idx = 0usize;
+                        ui.spacing_mut().item_spacing.y = 1.5;
+                        for (heading, items) in groups {
+                            ui.horizontal(|ui| {
+                                ui.add_space(10.0);
+                                ui.label(RichText::new(heading).font(fid(&th, 10.0)).strong().color(with_alpha(th.muted, 0.78)));
+                            });
+                            ui.add_space(2.0);
+                            for &tab in items {
+                                let count = match tab {
+                                    Tab::Games => Some(self.rows.iter().filter(|r| r.category == "game" && r.seconds > 0).count()),
+                                    Tab::Apps => Some(self.rows.iter().filter(|r| r.category == "app" && r.seconds > 0).count()),
+                                    Tab::Chat => { let n = crate::chat::unread_total(); if n > 0 { Some(n as usize) } else { None } },
+                                    _ => None,
+                                };
+                                if sidebar_nav_item(ui, &th, idx, tab, self.tab == tab, count) {
+                                    next_tab = Some(tab);
+                                }
+                                idx += 1;
+                            }
+                            ui.add_space(3.0);
                         }
-                        idx += 1;
-                    }
-                    ui.add_space(10.0);
-                }
+                    });
+
 
                 // Bottom profile & live presence card
                 ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
@@ -438,12 +456,13 @@ impl App {
                     let live_row = self.live.as_ref().and_then(|l| self.rows.iter().find(|r| r.key == l.key)).cloned();
                     let (g, a) = self.day_total(Local::now().date_naive());
                     let fx = &self.lib.fx;
+                    let online_id = crate::social::sidebar_identity();
 
-                    card_styled(ui, &th, 11.0, if live_row.is_some() && !paused { Some(th.success()) } else { None }, false, |ui| {
+                    card_styled(ui, &th, 9.0, if live_row.is_some() && !paused { Some(th.success()) } else { None }, false, |ui| {
                         ui.horizontal(|ui| {
                             let (av_rect, _) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
                             let center = av_rect.center();
-                            ui.painter().circle_filled(center, 15.0, mix(th.accent, th.card, 0.25));
+                            let av_bg = online_id.as_ref().map(|(_, _, c)| *c).unwrap_or_else(|| mix(th.accent, th.card, 0.25)); ui.painter().circle_filled(center, 15.0, av_bg);
                             match fx.avatar_ring {
                                 crate::fx::AvatarRing::None => {}
                                 crate::fx::AvatarRing::Nitro => { ui.painter().circle_stroke(center, 16.5, Stroke::new(2.0_f32, Color32::from_rgb(168, 85, 247))); }
@@ -453,9 +472,9 @@ impl App {
                             ui.painter().text(
                                 center,
                                 Align2::CENTER_CENTER,
-                                crate::library::initials(&fx.profile_name),
+                                crate::library::initials(online_id.as_ref().map(|(n, _, _)| n.as_str()).unwrap_or(&fx.profile_name)),
                                 fid(&th, 11.5),
-                                contrast(mix(th.accent, th.card, 0.25)),
+                                contrast(av_bg),
                             );
                             let badge_pos = av_rect.right_bottom() - vec2(5.0, 5.0);
                             ui.painter().circle_filled(badge_pos, 5.8, th.card);
@@ -463,7 +482,7 @@ impl App {
                             ui.painter().circle_filled(badge_pos, 4.2, status_col);
 
                             ui.vertical(|ui| {
-                                ui.add(egui::Label::new(RichText::new(&fx.profile_name).font(fid(&th, 13.0)).strong().color(th.text)).truncate());
+                                let disp_name = online_id.as_ref().map(|(n, _, _)| n.as_str()).unwrap_or(&fx.profile_name); ui.add(egui::Label::new(RichText::new(disp_name).font(fid(&th, 13.0)).strong().color(th.text)).truncate());
                                 let (sub, sub_col) = if paused {
                                     ("Tracking paused".to_string(), th.warning())
                                 } else if let Some(ref r) = live_row {
@@ -471,14 +490,24 @@ impl App {
                                 } else if !fx.custom_status.trim().is_empty() {
                                     (fx.custom_status.clone(), th.muted)
                                 } else {
-                                    (fx.user_status.label().to_string(), th.muted)
+                                    if let Some((_, ref handle, _)) = online_id { (handle.clone(), th.muted) } else { (fx.user_status.label().to_string(), th.muted) }
                                 };
                                 ui.add(egui::Label::new(RichText::new(sub).font(fid(&th, 11.0)).color(sub_col)).truncate());
                             });
                         });
 
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
+                        ui.add_space(4.0);
+                        if let Some((_sharing_on, s_label, s_col)) = crate::social::sidebar_sharing_status() {
+                            let pill_fg = if th.is_light() { mix(s_col, Color32::BLACK, 0.35) } else { mix(s_col, Color32::WHITE, 0.45) };
+                            let s_btn = egui::Button::new(RichText::new(format!("SHARING  {s_label}")).font(fid(&th, 9.5)).strong().color(pill_fg))
+                                .fill(with_alpha(s_col, 0.18))
+                                .stroke(Stroke::new(1.0_f32, with_alpha(s_col, 0.55)))
+                                .rounding(Rounding::same(6.0_f32));
+                            if ui.add_sized(vec2(ui.available_width(), 21.0), s_btn).on_hover_text("Click to adjust sharing & privacy").clicked() {
+                                next_tab = Some(Tab::Social);
+                            }
+                            ui.add_space(3.0);
+                        }                        ui.horizontal(|ui| {
                             ui.label(RichText::new("Today").font(fid(&th, 11.0)).color(th.muted));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.label(RichText::new(fmt_dur(g + a)).font(fid(&th, 11.5)).strong().color(th.text));
@@ -491,7 +520,7 @@ impl App {
                             let c1 = if frac >= 1.0 { th.warning() } else { th.accent_alt };
                             bar_gradient(ui, &th, frac, c0, c1, ui.available_width(), 5.0);
                         }
-                        ui.add_space(6.0);
+                        ui.add_space(4.0);
                         let lbl = if paused { "Resume" } else { "Pause" };
                         let ic = if paused { Icon::Play } else { Icon::Pause };
                         ui.allocate_ui(vec2(ui.available_width(), 28.0), |ui| {
@@ -505,7 +534,7 @@ impl App {
                 // Crisp vertical hairline divider separating sidebar from workspace.
                 let r = ui.max_rect();
                 ui.painter().line_segment(
-                    [pos2(r.right() + 14.0, r.top() - 16.0), pos2(r.right() + 14.0, r.bottom() + 16.0)],
+                    [pos2(r.right() + 12.0, r.top() - 11.0), pos2(r.right() + 12.0, r.bottom() + 11.0)],
                     Stroke::new(1.0_f32, with_alpha(th.border(), 0.9)),
                 );
             });
@@ -1300,6 +1329,7 @@ impl App {
     // ------------------------------------------------------------ settings
 
     fn page_settings(&mut self, ui: &mut Ui) {
+        self.page_account(ui);
         let th = self.theme.clone();
         let before = self.cfg.clone();
 
@@ -1391,6 +1421,9 @@ impl App {
                 ui.horizontal_wrapped(|ui| {
                     if icon_button(ui, &th, Some(Icon::Folder), "Data folder", false) {
                         system::open_folder(&self.data_dir);
+                    }
+                    if icon_button(ui, &th, Some(Icon::Download), "Export sync summary", false) {
+                        self.export_sync_payload();
                     }
                     if icon_button(ui, &th, Some(Icon::Download), "Export CSV", false) {
                         self.export_csv();
@@ -1558,6 +1591,21 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let frame_t = Instant::now();
         self.fx_ready();
+        self.poll_online_messages();
+        {
+            let idle_now = self.state.paused.load(Ordering::Relaxed) || self.state.effective_idle_secs() >= self.state.idle_threshold_secs.load(Ordering::Relaxed);
+            let act = if idle_now {
+                crate::social::LiveActivity { state: "idle", program_name: None, category: None, started_at: None }
+            } else if let Some(l) = self.live.as_ref() {
+                let (prog, cat) = self.rows.iter().find(|r| r.key == l.key).map(|r| (Some(r.name.clone()), Some(if r.category.eq_ignore_ascii_case("game") { "game" } else { "app" }))).unwrap_or((Some(l.key.clone()), Some("app")));
+                let state = if cat == Some("game") { "playing" } else { "using" };
+                crate::social::LiveActivity { state, program_name: prog, category: cat, started_at: crate::social::unix_to_rfc3339(l.start) }
+            } else {
+                crate::social::LiveActivity { state: "idle", program_name: None, category: None, started_at: None }
+            };
+            crate::social::tick(ctx, &self.db, act);
+        crate::chat::tick(ctx);
+        }
         crate::perf::mark("update: jobs");
         self.process_jobs(ctx);
         crate::perf::mark("update: auto covers");
@@ -1619,11 +1667,17 @@ impl eframe::App for App {
             .show(ctx, |ui| {
                 crate::perf::mark("page: header");
                 self.header(ui);
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                if self.tab == Tab::Chat {
+                    crate::perf::mark("page: chat");
+                    self.page_chat(ui);
+                } else {
+                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     match self.tab {
                         Tab::Overview => { crate::perf::mark("page: overview"); self.page_overview(ui) }
                         Tab::Games => { crate::perf::mark("page: games"); self.page_games(ui) }
                         Tab::Apps => { crate::perf::mark("page: apps"); self.page_apps(ui) }
+                        Tab::Social => { crate::perf::mark("page: social"); self.page_social(ui); if crate::social::take_open_chat() { self.tab = Tab::Chat; } }
+            Tab::Chat => { crate::perf::mark("page: chat"); self.page_chat(ui) }
                         Tab::History => { crate::perf::mark("page: history"); self.page_history(ui) }
                         Tab::Insights => { crate::perf::mark("page: insights"); self.page_insights(ui) }
                         Tab::Appearance => {
@@ -1635,109 +1689,244 @@ impl eframe::App for App {
                     }
                     ui.add_space(20.0);
                 });
+                }
             });
 
-        // Ctrl+K Quick Switcher & Instant Launcher
+        // Ctrl+K Quick Switcher v2 (Actions + Chats + Games & Apps + Arrow Navigation)
         let quick_open_id = Id::new("quick_switcher_open");
         let quick_q_id = Id::new("quick_switcher_query");
+        let quick_sel_id = Id::new("quick_switcher_sel");
         if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::K)) {
             let open = ctx.data_mut(|d| *d.get_temp_mut_or_default::<bool>(quick_open_id));
             ctx.data_mut(|d| {
                 d.insert_temp(quick_open_id, !open);
                 if !open {
                     d.insert_temp(quick_q_id, String::new());
+                    d.insert_temp(quick_sel_id, 0usize);
                 }
             });
         }
         if ctx.data_mut(|d| *d.get_temp_mut_or_default::<bool>(quick_open_id)) {
+            enum QkEntry {
+                Chat { cid: String, name: String, kind: String },
+                Row { id: i64, name: String, is_game: bool, seconds: i64, path: String },
+                TogglePause { currently_paused: bool },
+                OpenTab { label: &'static str, tab: Tab },
+            }
+
             let mut q = ctx.data_mut(|d| d.get_temp_mut_or_default::<String>(quick_q_id).clone());
+            let mut sel = ctx.data_mut(|d| *d.get_temp_mut_or_default::<usize>(quick_sel_id));
             let mut close = false;
             let mut jump: Option<(i64, bool)> = None;
+            let mut jump_chat: Option<String> = None;
+            let mut jump_tab: Option<Tab> = None;
+            let mut toggle_pause = false;
             let mut to_launch: Option<String> = None;
+
+            // Click-outside dimmed backdrop
+            egui::Area::new(Id::new("quick_switcher_dim"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(pos2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    let sr = ctx.screen_rect();
+                    let resp = ui.allocate_rect(sr, Sense::click());
+                    ui.painter().rect_filled(sr, Rounding::ZERO, Color32::from_black_alpha(145));
+                    if resp.clicked() {
+                        close = true;
+                    }
+                });
 
             egui::Window::new("Quick Switcher")
                 .title_bar(false)
                 .collapsible(false)
                 .resizable(false)
                 .order(egui::Order::Foreground)
-                .anchor(Align2::CENTER_TOP, [0.0, 88.0])
-                .fixed_size([490.0, 350.0])
+                .anchor(Align2::CENTER_TOP, [0.0, 76.0])
+                .fixed_size([528.0_f32.min((ctx.screen_rect().width() - 28.0).max(280.0)), 392.0_f32.min((ctx.screen_rect().height() - 110.0).max(220.0))])
                 .frame(
                     egui::Frame::none()
-                        .fill(th.elevated())
-                        .rounding(Rounding::same(th.card_rounding()))
-                        .stroke(Stroke::new(1.2_f32, th.border_strong()))
+                        .fill(crate::ui_kit::frosted_panel(&th, false, 0.92))
+                        .rounding(Rounding::same(14.0))
+                        .stroke(crate::ui_kit::hairline(&th))
                         .inner_margin(Margin::same(14.0)),
                 )
                 .show(ctx, |ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                    let prev_q = q.clone();
                     ui.horizontal(|ui| {
                         let (ir, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
-                        paint_icon(ui.painter(), ir.center(), 15.0, Icon::Search, th.accent, 1.7);
+                        crate::ui_kit::paint_ui_icon(ui.painter(), ir.center(), 15.0, crate::ui_kit::UiIcon::Search, th.accent);
                         let resp = ui.add(
                             egui::TextEdit::singleline(&mut q)
                                 .frame(false)
                                 .desired_width(ui.available_width() - 52.0)
-                                .hint_text("Search games or apps to jump or launch..."),
+                                .hint_text("Jump to chats, games, apps, or actions..."),
                         );
-                        resp.request_focus();
+                        if ui.memory(|m| m.focused().is_none()) || resp.gained_focus() {
+                            resp.request_focus();
+                        }
                         kbd_pill(ui, &th, "ESC");
                     });
+                    if q != prev_q {
+                        sel = 0;
+                    }
                     if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                         close = true;
                     }
-                    ui.separator();
+                    crate::ui_kit::divider(ui, &th);
 
                     let ql = q.trim().to_lowercase();
-                    let matches: Vec<(i64, String, bool, i64, String)> = self
-                        .rows
-                        .iter()
-                        .filter(|r| ql.is_empty() || r.name.to_lowercase().contains(&ql) || r.exe.to_lowercase().contains(&ql))
-                        .take(14)
-                        .map(|r| (r.id, r.name.clone(), r.category == "game", r.seconds, r.path.clone()))
-                        .collect();
+                    let cur_paused = self.state.paused.load(Ordering::Relaxed);
+                    let mut entries: Vec<QkEntry> = Vec::new();
 
+                    // Quick actions
+                    let action_specs: [(&str, Option<Tab>); 5] = [
+                        (if cur_paused { "Resume Tracking" } else { "Pause Tracking" }, None),
+                        ("Open Chat", Some(Tab::Chat)),
+                        ("Open Friends", Some(Tab::Social)),
+                        ("Open Games", Some(Tab::Games)),
+                        ("Open Settings", Some(Tab::Settings)),
+                    ];
+                    for (lbl, tab_opt) in action_specs {
+                        if ql.is_empty() || lbl.to_lowercase().contains(&ql) || "action".contains(&ql) {
+                            match tab_opt {
+                                None => entries.push(QkEntry::TogglePause { currently_paused: cur_paused }),
+                                Some(tab) => entries.push(QkEntry::OpenTab { label: lbl, tab }),
+                            }
+                        }
+                    }
+
+                    // DMs & Group Chats
+                    for (cid, name, kind) in crate::chat::quick_jump_items() {
+                        if ql.is_empty() || name.to_lowercase().contains(&ql) || kind.contains(&ql) || "chat".contains(&ql) {
+                            entries.push(QkEntry::Chat { cid, name, kind });
+                            if entries.len() >= 14 {
+                                break;
+                            }
+                        }
+                    }
+
+                    // Games & Apps
+                    for r in &self.rows {
+                        if ql.is_empty() || r.name.to_lowercase().contains(&ql) || r.exe.to_lowercase().contains(&ql) {
+                            entries.push(QkEntry::Row {
+                                id: r.id,
+                                name: r.name.clone(),
+                                is_game: r.category == "game",
+                                seconds: r.seconds,
+                                path: r.path.clone(),
+                            });
+                            if entries.len() >= 22 {
+                                break;
+                            }
+                        }
+                    }
+
+                    let max_idx = entries.len().saturating_sub(1);
+                    if sel > max_idx {
+                        sel = max_idx;
+                    }
+                    if ui.input(|i| i.key_pressed(egui::Key::ArrowDown)) && !entries.is_empty() {
+                        sel = (sel + 1) % entries.len();
+                    }
+                    if ui.input(|i| i.key_pressed(egui::Key::ArrowUp)) && !entries.is_empty() {
+                        sel = if sel == 0 { max_idx } else { sel - 1 };
+                    }
                     if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        if let Some((id, _, is_game, _, _)) = matches.first() {
-                            jump = Some((*id, *is_game));
+                        if let Some(e) = entries.get(sel) {
+                            match e {
+                                QkEntry::Chat { cid, .. } => jump_chat = Some(cid.clone()),
+                                QkEntry::Row { id, is_game, .. } => jump = Some((*id, *is_game)),
+                                QkEntry::TogglePause { .. } => toggle_pause = true,
+                                QkEntry::OpenTab { tab, .. } => jump_tab = Some(*tab),
+                            }
                             close = true;
                         }
                     }
 
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        if matches.is_empty() {
-                            empty_state(ui, &th, Icon::Search, "No matches", "Try a different game or executable name.");
+                    egui::ScrollArea::vertical().id_salt("qk_scroll_v2").show(ui, |ui| {
+                        ui.spacing_mut().item_spacing = vec2(6.0, 2.0);
+                        if entries.is_empty() {
+                            empty_state(ui, &th, Icon::Search, "No matches", "Try a chat, game, app, or action name.");
                         }
-                        for (i, (id, name, is_game, seconds, path)) in matches.into_iter().enumerate() {
-                            let col = if is_game { th.game } else { th.app };
-                            let (row_rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
+                        for (i, entry) in entries.into_iter().enumerate() {
+                            let is_sel = i == sel;
+                            let (row_rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
                             let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
                             let p = ui.painter();
-                            if resp.hovered() || i == 0 {
-                                p.rect_filled(row_rect, Rounding::same(6.0), with_alpha(col, if resp.hovered() { 0.16 } else { 0.08 }));
+                            let accent_col = match &entry {
+                                QkEntry::Chat { .. } => th.accent,
+                                QkEntry::Row { is_game, .. } => if *is_game { th.game } else { th.app },
+                                QkEntry::TogglePause { currently_paused } => if *currently_paused { th.success() } else { th.warning() },
+                                QkEntry::OpenTab { .. } => th.accent_alt,
+                            };
+                            if resp.hovered() || is_sel {
+                                p.rect_filled(row_rect, Rounding::same(8.0), with_alpha(accent_col, if resp.hovered() { 0.22 } else { 0.14 }));
                             }
-                            paint_icon(p, pos2(row_rect.left() + 14.0, row_rect.center().y), 14.0, if is_game { Icon::Games } else { Icon::Apps }, col, 1.5);
-                            let name_right = row_rect.right() - if path.is_empty() { 80.0 } else { 150.0 };
-                            let name_rect = Rect::from_min_max(pos2(row_rect.left() + 30.0, row_rect.top()), pos2(name_right.max(row_rect.left() + 80.0), row_rect.bottom()));
-                            ui.painter_at(name_rect).text(pos2(name_rect.left(), name_rect.center().y), Align2::LEFT_CENTER, &name, fid(&th, 13.0), th.text);
-                            p.text(pos2(row_rect.right() - if path.is_empty() { 10.0 } else { 78.0 }, row_rect.center().y), Align2::RIGHT_CENTER, fmt_dur(seconds), fid(&th, 11.5), th.muted);
+                            if resp.hovered() {
+                                sel = i;
+                            }
 
-                            if !path.is_empty() {
-                                let play_rect = Rect::from_min_size(pos2(row_rect.right() - 68.0, row_rect.center().y - 11.0), vec2(60.0, 22.0));
-                                let presp = ui.interact(play_rect, ui.id().with(("qk_play", id)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-                                p.rect_filled(play_rect, Rounding::same(5.0), if presp.hovered() { th.accent } else { th.cell() });
-                                let pfg = if presp.hovered() { contrast(th.accent) } else { th.text };
-                                paint_icon(p, pos2(play_rect.left() + 13.0, play_rect.center().y), 9.0, Icon::Play, pfg, 1.4);
-                                p.text(pos2(play_rect.left() + 23.0, play_rect.center().y), Align2::LEFT_CENTER, "Play", fid(&th, 11.0), pfg);
-                                if presp.clicked() {
-                                    to_launch = Some(path);
-                                    close = true;
+                            match entry {
+                                QkEntry::TogglePause { currently_paused } => {
+                                    crate::ui_kit::paint_ui_icon(p, pos2(row_rect.left() + 15.0, row_rect.center().y), 13.0, crate::ui_kit::UiIcon::Spark, accent_col);
+                                    p.text(pos2(row_rect.left() + 32.0, row_rect.center().y), Align2::LEFT_CENTER, if currently_paused { "Resume Tracking" } else { "Pause Tracking" }, fid(&th, 13.0), th.text);
+                                    p.text(pos2(row_rect.right() - 10.0, row_rect.center().y), Align2::RIGHT_CENTER, "ACTION", fid(&th, 9.5), th.muted);
+                                    if resp.clicked() {
+                                        toggle_pause = true;
+                                        close = true;
+                                    }
+                                }
+                                QkEntry::OpenTab { label, tab } => {
+                                    crate::ui_kit::paint_ui_icon(p, pos2(row_rect.left() + 15.0, row_rect.center().y), 13.0, crate::ui_kit::UiIcon::Hash, accent_col);
+                                    p.text(pos2(row_rect.left() + 32.0, row_rect.center().y), Align2::LEFT_CENTER, label, fid(&th, 13.0), th.text);
+                                    p.text(pos2(row_rect.right() - 10.0, row_rect.center().y), Align2::RIGHT_CENTER, "JUMP", fid(&th, 9.5), th.muted);
+                                    if resp.clicked() {
+                                        jump_tab = Some(tab);
+                                        close = true;
+                                    }
+                                }
+                                QkEntry::Chat { cid, name, kind } => {
+                                    let ic = if kind == "group" { crate::ui_kit::UiIcon::Users } else { crate::ui_kit::UiIcon::Hash };
+                                    crate::ui_kit::paint_ui_icon(p, pos2(row_rect.left() + 15.0, row_rect.center().y), 13.5, ic, accent_col);
+                                    let name_rect = Rect::from_min_max(pos2(row_rect.left() + 32.0, row_rect.top()), pos2(row_rect.right() - 68.0, row_rect.bottom()));
+                                    ui.painter_at(name_rect).text(pos2(name_rect.left(), name_rect.center().y), Align2::LEFT_CENTER, &name, fid(&th, 13.0), th.text);
+                                    p.text(pos2(row_rect.right() - 10.0, row_rect.center().y), Align2::RIGHT_CENTER, if kind == "group" { "GROUP" } else { "DM" }, fid(&th, 9.5), th.muted);
+                                    if resp.clicked() {
+                                        jump_chat = Some(cid);
+                                        close = true;
+                                    }
+                                }
+                                QkEntry::Row { id, name, is_game, seconds, path } => {
+                                    paint_icon(p, pos2(row_rect.left() + 15.0, row_rect.center().y), 14.0, if is_game { Icon::Games } else { Icon::Apps }, accent_col, 1.5);
+                                    let name_right = row_rect.right() - if path.is_empty() { 80.0 } else { 150.0 };
+                                    let name_rect = Rect::from_min_max(pos2(row_rect.left() + 32.0, row_rect.top()), pos2(name_right.max(row_rect.left() + 80.0), row_rect.bottom()));
+                                    ui.painter_at(name_rect).text(pos2(name_rect.left(), name_rect.center().y), Align2::LEFT_CENTER, &name, fid(&th, 13.0), th.text);
+                                    p.text(pos2(row_rect.right() - if path.is_empty() { 10.0 } else { 78.0 }, row_rect.center().y), Align2::RIGHT_CENTER, fmt_dur(seconds), fid(&th, 11.5), th.muted);
+
+                                    if !path.is_empty() {
+                                        let play_rect = Rect::from_min_size(pos2(row_rect.right() - 68.0, row_rect.center().y - 11.0), vec2(60.0, 22.0));
+                                        let presp = ui.interact(play_rect, ui.id().with(("qk_play", id)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+                                        p.rect_filled(play_rect, Rounding::same(6.0), if presp.hovered() { th.accent } else { crate::ui_kit::well_fill(&th, false) });
+                                        let pfg = if presp.hovered() { contrast(th.accent) } else { th.text };
+                                        paint_icon(p, pos2(play_rect.left() + 13.0, play_rect.center().y), 9.0, Icon::Play, pfg, 1.4);
+                                        p.text(pos2(play_rect.left() + 23.0, play_rect.center().y), Align2::LEFT_CENTER, "Play", fid(&th, 11.0), pfg);
+                                        if presp.clicked() {
+                                            to_launch = Some(path);
+                                            close = true;
+                                        }
+                                    }
+                                    if resp.clicked() && to_launch.is_none() {
+                                        jump = Some((id, is_game));
+                                        close = true;
+                                    }
                                 }
                             }
-                            if resp.clicked() && to_launch.is_none() {
-                                jump = Some((id, is_game));
-                                close = true;
-                            }
                         }
+                    });
+                    crate::ui_kit::divider(ui, &th);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("↑↓ navigate   ↵ open   ESC close").font(fid(&th, 10.0)).color(th.muted));
                     });
                 });
 
@@ -1747,11 +1936,24 @@ impl eframe::App for App {
                     Err(e) => self.toast(format!("Could not start it: {e}")),
                 }
             }
+            if toggle_pause {
+                let next = !self.state.paused.load(Ordering::Relaxed);
+                self.state.paused.store(next, Ordering::Relaxed);
+                self.toast(if next { "Tracking paused." } else { "Tracking resumed." });
+            }
+            if let Some(tab) = jump_tab {
+                self.tab = tab;
+            }
+            if let Some(cid) = jump_chat {
+                self.tab = Tab::Chat;
+                crate::chat::select_conversation(ctx, &cid);
+            }
             if let Some((id, is_game)) = jump {
                 self.jump_to_row(id, is_game);
             }
             ctx.data_mut(|d| {
                 d.insert_temp(quick_q_id, q);
+                d.insert_temp(quick_sel_id, sel);
                 if close {
                     d.insert_temp(quick_open_id, false);
                 }
@@ -1766,6 +1968,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        crate::social::send_offline_sync(&self.db);
         self.state.quit.store(true, Ordering::Relaxed);
         std::thread::sleep(Duration::from_millis(1200));
     }

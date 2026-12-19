@@ -785,6 +785,7 @@ pub(crate) fn launch_with_args(target: &str, args: &str) -> Result<(), String> {
         return Err("No launch path configured".to_string());
     }
     let args = args.trim();
+    crate::perf::note(&format!("launch: target={target} args={args}"));
     let lower = target.to_lowercase();
     let is_uri = target.contains("://");
     let is_shell_doc = lower.ends_with(".lnk")
@@ -893,6 +894,7 @@ fn detect_launcher_for_game(tracked_exe: &str, game_name: &str) -> Option<String
     None
 }
 
+#[allow(dead_code)]
 pub(crate) fn pill(ui: &mut Ui, th: &Theme, text: &str, color: Color32) {
     let pal = Pal::from_theme(th);
     pill_pal(ui, &pal, text, color);
@@ -2723,7 +2725,7 @@ impl App {
         }
     }
 
-    pub(crate) fn apply_actions(&mut self, ctx: &egui::Context, actions: Vec<Action>) {
+    fn apply_actions(&mut self, ctx: &egui::Context, actions: Vec<Action>) {
         if actions.is_empty() {
             return;
         }
@@ -3024,7 +3026,7 @@ impl App {
             .resizable(false)
             .order(Order::Foreground)
             .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-            .fixed_size([win_w, win_h])
+            .fixed_size([win_w.min((ctx.screen_rect().width() - 32.0).max(260.0)), win_h.min((ctx.screen_rect().height() - 80.0).max(180.0))])
             .show(ctx, |ui| {
                 if pairs.is_empty() {
                     ui.add_space(28.0);
@@ -3114,7 +3116,7 @@ impl App {
             .resizable(false)
             .order(Order::Foreground)
             .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-            .fixed_size([win_w, 224.0])
+            .fixed_size([win_w.min((ctx.screen_rect().width() - 32.0).max(260.0)), 224.0_f32.min((ctx.screen_rect().height() - 80.0).max(160.0))])
             .show(ctx, |ui| {
                 ui.label(
                     RichText::new(format!(
@@ -3199,7 +3201,7 @@ impl App {
             .resizable(false)
             .order(Order::Foreground)
             .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-            .fixed_size([max_w, max_h])
+            .fixed_size([max_w.min((ctx.screen_rect().width() - 32.0).max(260.0)), max_h.min((ctx.screen_rect().height() - 80.0).max(180.0))])
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
@@ -3723,7 +3725,7 @@ impl App {
                     .resizable(false)
                     .order(Order::Foreground)
                     .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-                    .fixed_size([mw, mh])
+                    .fixed_size([mw.min((ctx.screen_rect().width() - 32.0).max(260.0)), mh.min((ctx.screen_rect().height() - 80.0).max(180.0))])
                     .frame(panel_frame(&pal, 16.0))
                     .show(&ctx, |ui| {
                         egui::ScrollArea::vertical().show(ui, |ui| {

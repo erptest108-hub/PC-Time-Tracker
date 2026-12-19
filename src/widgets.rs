@@ -106,6 +106,8 @@ pub enum Icon {
     Shield,
     Sliders,
     Eye,
+    Friends,
+    Chat,
 }
 
 pub fn paint_icon(painter: &egui::Painter, c: Pos2, size: f32, icon: Icon, color: Color32, width: f32) {
@@ -114,6 +116,22 @@ pub fn paint_icon(painter: &egui::Painter, c: Pos2, size: f32, icon: Icon, color
     let p = |x: f32, y: f32| pos2(c.x + x * r, c.y + y * r);
 
     match icon {
+        Icon::Friends => {
+            painter.circle_stroke(p(-0.26, -0.34), (r * 0.28).max(1.5), st);
+            painter.line_segment([p(-0.82, 0.72), p(-0.70, 0.24)], st);
+            painter.line_segment([p(-0.70, 0.24), p(0.18, 0.24)], st);
+            painter.line_segment([p(0.18, 0.24), p(0.30, 0.72)], st);
+            painter.circle_stroke(p(0.42, -0.44), (r * 0.21).max(1.2), st);
+            painter.line_segment([p(0.34, 0.08), p(0.76, 0.08)], st);
+            painter.line_segment([p(0.76, 0.08), p(0.86, 0.56)], st);
+        }
+        Icon::Chat => {
+            painter.rect_stroke(Rect::from_min_max(p(-0.86, -0.72), p(0.86, 0.36)), Rounding::same(r * 0.30), st);
+            painter.line_segment([p(-0.42, 0.36), p(-0.62, 0.78)], st);
+            painter.line_segment([p(-0.62, 0.78), p(-0.02, 0.36)], st);
+            painter.line_segment([p(-0.46, -0.32), p(0.46, -0.32)], st);
+            painter.line_segment([p(-0.46, 0.02), p(0.16, 0.02)], st);
+        }
         Icon::Overview => {
             let g = 0.14;
             let s = 0.78;
@@ -305,8 +323,11 @@ pub fn card_styled<R>(
         .stroke(Stroke::new(border_w, border_col))
         .inner_margin(Margin::same(margin))
         .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            add(ui)
+            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.set_width(ui.available_width());
+                add(ui)
+            })
+            .inner
         });
 
     let rect = out.response.rect;

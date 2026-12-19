@@ -53,6 +53,7 @@ pub struct AppRow {
     pub name: String,
     pub path: String,
     pub category: String, // "game" or "app"
+    #[allow(dead_code)]
     pub suggested: bool,  // seen fullscreen - might be a game
     pub favorite: bool,
     pub seconds: i64,     // combined with any merged children in range
@@ -65,6 +66,7 @@ pub struct AppRow {
     pub launch_args: String, // optional launch arguments
     pub target_secs: i64,    // completion goal in seconds (0 = none)
     pub tag: String,         // "", "focus", "neutral", "distraction"
+    #[allow(dead_code)]
     pub merged_into: i64,    // 0 = top-level, >0 = merged into parent app id
 }
 
@@ -89,8 +91,10 @@ pub struct MergedPair {
     pub child_exe: String,
     pub child_secs: i64,
     pub child_sessions: i64,
+    #[allow(dead_code)]
     pub parent_id: i64,
     pub parent_name: String,
+    #[allow(dead_code)]
     pub parent_category: String,
 }
 
@@ -409,6 +413,7 @@ impl Db {
         map
     }
 
+    #[allow(dead_code)]
     pub fn aliases_for(&self, parent_id: i64) -> Vec<String> {
         let Ok(mut stmt) = self.conn.prepare(
             "SELECT DISTINCT alias_key FROM app_aliases WHERE parent_id = ?1 ORDER BY alias_key",
@@ -421,6 +426,7 @@ impl Db {
         rows.flatten().collect()
     }
 
+    #[allow(dead_code)]
     pub fn clear_aliases(&self, parent_id: i64) -> Result<()> {
         self.conn.execute("UPDATE apps SET merged_into = 0 WHERE merged_into = ?1", params![parent_id])?;
         self.conn.execute("DELETE FROM app_aliases WHERE parent_id = ?1", params![parent_id])?;

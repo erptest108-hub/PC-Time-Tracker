@@ -9,6 +9,10 @@ mod library;
 mod fx;
 mod overlay;
 mod perf;
+mod online;
+mod social;
+mod ui_kit;
+mod chat;
 mod media;
 mod system;
 mod theme;
@@ -61,7 +65,7 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title(system::WINDOW_TITLE)
             .with_inner_size([1180.0, 800.0])
-            .with_min_inner_size([900.0, 580.0])
+            .with_min_inner_size([720.0, 500.0])
             .with_icon(Arc::new(icon))
             .with_visible(!start_hidden),
         ..Default::default()
@@ -74,6 +78,7 @@ fn main() -> eframe::Result {
             theme.apply(&cc.egui_ctx);
             egui_extras::install_image_loaders(&cc.egui_ctx);
             overlay::start(&db, cc.egui_ctx.clone());
+            online::start(cc.egui_ctx.clone());
             tracker::spawn(db_path, state.clone(), cc.egui_ctx.clone());
             let tray = system::create_tray(state.clone());
             if tray.is_none() && start_hidden {

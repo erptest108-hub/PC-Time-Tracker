@@ -361,6 +361,7 @@ impl Theme {
         if op >= 0.99 { self.card } else { with_alpha(self.card, op) }
     }
 
+    #[allow(dead_code)]
     pub fn side_fill(&self, has_backdrop: bool) -> Color32 {
         if has_backdrop {
             let op = (self.card_opacity * 0.92).clamp(0.70, 0.94);
