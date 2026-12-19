@@ -413,7 +413,9 @@ impl App {
                 ui.add_space(9.0);
 
                 // Grouped navigation (scrolls gracefully on short viewports so footer card never clips)
-                let footer_reserve = if self.cfg.total_limit_min > 0 { 188.0_f32 } else { 174.0_f32 };
+                let footer_h_id = Id::new("sidebar_footer_h_v2");
+                let est_footer_h = ctx.data(|d| d.get_temp::<f32>(footer_h_id)).unwrap_or(122.0);
+                let footer_reserve = est_footer_h + 14.0;
                 let nav_max_h = (ui.available_height() - footer_reserve).max(96.0);
                 egui::ScrollArea::vertical()
                     .id_salt("sidebar_nav_scroll")
@@ -450,86 +452,142 @@ impl App {
                     });
 
 
-                // Bottom profile & live presence card
-                ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                // Bottom profile & live presence card (top_down + measured spacer = zero vertical stretch!)
+                let top_gap = (ui.available_height() - est_footer_h - 6.0).max(6.0);
+                ui.add_space(top_gap);
+                let footer_resp = ui.with_layout(Layout::top_down(Align::Min), |ui| {
                     let paused = self.state.paused.load(Ordering::Relaxed);
                     let live_row = self.live.as_ref().and_then(|l| self.rows.iter().find(|r| r.key == l.key)).cloned();
                     let (g, a) = self.day_total(Local::now().date_naive());
                     let fx = &self.lib.fx;
                     let online_id = crate::social::sidebar_identity();
 
-                    card_styled(ui, &th, 9.0, if live_row.is_some() && !paused { Some(th.success()) } else { None }, false, |ui| {
+                    card_styled(ui, &th, 8.0, if live_row.is_some() && !paused { Some(th.success()) } else { None }, false, |ui| {
                         ui.horizontal(|ui| {
-                            let (av_rect, _) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
+                            let (av_rect, _) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
                             let center = av_rect.center();
-                            let av_bg = online_id.as_ref().map(|(_, _, c)| *c).unwrap_or_else(|| mix(th.accent, th.card, 0.25)); ui.painter().circle_filled(center, 15.0, av_bg);
+                            let av_bg = online_id.as_ref().map(|(_, _, c)| *c).unwrap_or_else(|| mix(th.accent, th.card, 0.25));
+                            ui.painter().circle_filled(center, 13.5, av_bg);
                             match fx.avatar_ring {
                                 crate::fx::AvatarRing::None => {}
-                                crate::fx::AvatarRing::Nitro => { ui.painter().circle_stroke(center, 16.5, Stroke::new(2.0_f32, Color32::from_rgb(168, 85, 247))); }
-                                crate::fx::AvatarRing::Cyber => { ui.painter().circle_stroke(center, 16.5, Stroke::new(2.0_f32, Color32::from_rgb(56, 189, 248))); }
-                                crate::fx::AvatarRing::Gold => { ui.painter().circle_stroke(center, 16.5, Stroke::new(2.0_f32, Color32::GOLD)); }
+                                crate::fx::AvatarRing::Nitro => { ui.painter().circle_stroke(center, 15.0, Stroke::new(1.8_f32, Color32::from_rgb(168, 85, 247))); }
+                                crate::fx::AvatarRing::Cyber => { ui.painter().circle_stroke(center, 15.0, Stroke::new(1.8_f32, Color32::from_rgb(56, 189, 248))); }
+                                crate::fx::AvatarRing::Gold => { ui.painter().circle_stroke(center, 15.0, Stroke::new(1.8_f32, Color32::GOLD)); }
                             }
                             ui.painter().text(
                                 center,
                                 Align2::CENTER_CENTER,
                                 crate::library::initials(online_id.as_ref().map(|(n, _, _)| n.as_str()).unwrap_or(&fx.profile_name)),
-                                fid(&th, 11.5),
+                                fid(&th, 10.5),
                                 contrast(av_bg),
                             );
-                            let badge_pos = av_rect.right_bottom() - vec2(5.0, 5.0);
-                            ui.painter().circle_filled(badge_pos, 5.8, th.card);
+                            let badge_pos = av_rect.right_bottom() - vec2(4.0, 4.0);
+                            ui.painter().circle_filled(badge_pos, 5.2, th.card);
                             let status_col = if paused { th.warning() } else { fx.user_status.color() };
-                            ui.painter().circle_filled(badge_pos, 4.2, status_col);
+                            ui.painter().circle_filled(badge_pos, 3.8, status_col);
 
                             ui.vertical(|ui| {
-                                let disp_name = online_id.as_ref().map(|(n, _, _)| n.as_str()).unwrap_or(&fx.profile_name); ui.add(egui::Label::new(RichText::new(disp_name).font(fid(&th, 13.0)).strong().color(th.text)).truncate());
+                                ui.spacing_mut().item_spacing.y = 0.5;
+                                let disp_name = online_id.as_ref().map(|(n, _, _)| n.as_str()).unwrap_or(&fx.profile_name);
+                                ui.horizontal(|ui| {
+                                    let share_info = crate::social::sidebar_sharing_status();
+                                    let pill_reserve = if share_info.is_some() { 58.0 } else { 0.0 };
+                                    ui.allocate_ui(vec2((ui.available_width() - pill_reserve).max(40.0), 16.0), |ui| {
+                                        ui.add(egui::Label::new(RichText::new(disp_name).font(fid(&th, 12.5)).strong().color(th.text)).truncate());
+                                    });
+                                    if let Some((sharing_on, s_label, s_col)) = share_info {
+                                        let short_lbl = if sharing_on {
+                                            "Live"
+                                        } else if s_label.to_ascii_uppercase().contains("PAUSE") {
+                                            "Paused"
+                                        } else {
+                                            "Hidden"
+                                        };
+                                        let pill_fg = if th.is_light() { mix(s_col, Color32::BLACK, 0.35) } else { mix(s_col, Color32::WHITE, 0.40) };
+                                        let (pr, presp) = ui.allocate_exact_size(vec2(52.0, 16.0), Sense::click());
+                                        let presp = presp.on_hover_cursor(CursorIcon::PointingHand)
+                                            .on_hover_text(format!("Sharing: {s_label} (click to open privacy)"));
+                                        ui.painter().rect_filled(pr, Rounding::same(99.0), with_alpha(s_col, if presp.hovered() { 0.24 } else { 0.14 }));
+                                        ui.painter().rect_stroke(pr, Rounding::same(99.0), Stroke::new(1.0_f32, with_alpha(s_col, if presp.hovered() { 0.65 } else { 0.38 })));
+                                        ui.painter().circle_filled(pos2(pr.left() + 8.0, pr.center().y), 2.6, s_col);
+                                        ui.painter().text(pos2(pr.left() + 14.0, pr.center().y), Align2::LEFT_CENTER, short_lbl, fid(&th, 9.2), pill_fg);
+                                        if presp.clicked() {
+                                            next_tab = Some(Tab::Social);
+                                        }
+                                    }
+                                });
                                 let (sub, sub_col) = if paused {
                                     ("Tracking paused".to_string(), th.warning())
                                 } else if let Some(ref r) = live_row {
                                     (format!("Active: {}", r.name), th.success())
                                 } else if !fx.custom_status.trim().is_empty() {
                                     (fx.custom_status.clone(), th.muted)
+                                } else if let Some((_, ref handle, _)) = online_id {
+                                    (handle.clone(), th.muted)
                                 } else {
-                                    if let Some((_, ref handle, _)) = online_id { (handle.clone(), th.muted) } else { (fx.user_status.label().to_string(), th.muted) }
+                                    (fx.user_status.label().to_string(), th.muted)
                                 };
-                                ui.add(egui::Label::new(RichText::new(sub).font(fid(&th, 11.0)).color(sub_col)).truncate());
+                                ui.add(egui::Label::new(RichText::new(sub).font(fid(&th, 10.5)).color(sub_col)).truncate());
                             });
                         });
 
-                        ui.add_space(4.0);
-                        if let Some((_sharing_on, s_label, s_col)) = crate::social::sidebar_sharing_status() {
-                            let pill_fg = if th.is_light() { mix(s_col, Color32::BLACK, 0.35) } else { mix(s_col, Color32::WHITE, 0.45) };
-                            let s_btn = egui::Button::new(RichText::new(format!("SHARING  {s_label}")).font(fid(&th, 9.5)).strong().color(pill_fg))
-                                .fill(with_alpha(s_col, 0.18))
-                                .stroke(Stroke::new(1.0_f32, with_alpha(s_col, 0.55)))
-                                .rounding(Rounding::same(6.0_f32));
-                            if ui.add_sized(vec2(ui.available_width(), 21.0), s_btn).on_hover_text("Click to adjust sharing & privacy").clicked() {
-                                next_tab = Some(Tab::Social);
-                            }
-                            ui.add_space(3.0);
-                        }                        ui.horizontal(|ui| {
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
                             ui.label(RichText::new("Today").font(fid(&th, 11.0)).color(th.muted));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.label(RichText::new(fmt_dur(g + a)).font(fid(&th, 11.5)).strong().color(th.text));
                             });
                         });
                         if self.cfg.total_limit_min > 0 {
+                            ui.add_space(2.0);
                             let lim = (self.cfg.total_limit_min * 60) as f32;
                             let frac = ((g + a) as f32 / lim).clamp(0.0, 1.0);
                             let c0 = if frac >= 1.0 { th.danger() } else { th.accent };
                             let c1 = if frac >= 1.0 { th.warning() } else { th.accent_alt };
                             bar_gradient(ui, &th, frac, c0, c1, ui.available_width(), 5.0);
                         }
-                        ui.add_space(4.0);
-                        let lbl = if paused { "Resume" } else { "Pause" };
+                        ui.add_space(6.0);
+                        let lbl = if paused { "Resume Tracking" } else { "Pause Tracking" };
                         let ic = if paused { Icon::Play } else { Icon::Pause };
-                        ui.allocate_ui(vec2(ui.available_width(), 28.0), |ui| {
-                            if icon_button(ui, &th, Some(ic), lbl, paused) {
-                                self.state.paused.store(!paused, Ordering::Relaxed);
-                            }
-                        });
+                        let (br, bresp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
+                        let bresp = bresp.on_hover_cursor(CursorIcon::PointingHand);
+                        let bfill = if paused {
+                            with_alpha(th.warning(), if bresp.hovered() { 0.28 } else { 0.18 })
+                        } else if bresp.hovered() {
+                            th.hover_fill()
+                        } else {
+                            th.cell()
+                        };
+                        let bborder = if paused {
+                            with_alpha(th.warning(), 0.65)
+                        } else if bresp.hovered() {
+                            th.border_strong()
+                        } else {
+                            th.border()
+                        };
+                        let bfg = if paused {
+                            if th.is_light() { mix(th.warning(), Color32::BLACK, 0.35) } else { mix(th.warning(), Color32::WHITE, 0.35) }
+                        } else {
+                            th.text
+                        };
+                        let bp = ui.painter();
+                        bp.rect_filled(br, Rounding::same(th.control_rounding()), bfill);
+                        bp.rect_stroke(br, Rounding::same(th.control_rounding()), Stroke::new(1.0_f32, bborder));
+                        let gal = bp.layout_no_wrap(lbl.to_string(), fid(&th, 11.5), bfg);
+                        let total_w = 18.0 + gal.size().x;
+                        let sx = br.center().x - total_w * 0.5;
+                        paint_icon(bp, pos2(sx + 6.0, br.center().y), 12.5, ic, bfg, 1.7);
+                        bp.galley(pos2(sx + 18.0, br.center().y - gal.size().y * 0.5), gal, bfg);
+                        if bresp.clicked() {
+                            self.state.paused.store(!paused, Ordering::Relaxed);
+                        }
                     });
                 });
+                let measured_fh = footer_resp.response.rect.height().clamp(72.0, 260.0);
+                if (measured_fh - est_footer_h).abs() > 1.0 {
+                    ctx.data_mut(|d| d.insert_temp(footer_h_id, measured_fh));
+                    ctx.request_repaint();
+                }
 
                 // Crisp vertical hairline divider separating sidebar from workspace.
                 let r = ui.max_rect();
@@ -547,29 +605,46 @@ impl App {
 
     fn header(&mut self, ui: &mut Ui) {
         let th = self.theme.clone();
-        ui.horizontal(|ui| {
+        let stack_range = self.tab.has_range() && ui.available_width() < 640.0;
+        let render_title = |ui: &mut Ui, th: &Theme, tab: Tab, paused: bool, is_live: bool| {
             ui.vertical(|ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(self.tab.title()).font(fid(&th, 25.0)).strong().color(th.text));
-                    if self.state.paused.load(Ordering::Relaxed) {
-                        badge_pill(ui, &th, "PAUSED", th.warning());
-                    } else if self.live.is_some() {
-                        live_dot(ui, &th, th.success(), 3.8, true);
-                        badge_pill(ui, &th, "LIVE", th.success());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(tab.title()).font(fid(th, 25.0)).strong().color(th.text));
+                    if paused {
+                        badge_pill(ui, th, "PAUSED", th.warning());
+                    } else if is_live {
+                        live_dot(ui, th, th.success(), 3.8, true);
+                        badge_pill(ui, th, "LIVE", th.success());
                     }
                 });
-                ui.label(RichText::new(self.tab.subtitle()).font(fid(&th, 12.0)).color(th.muted));
+                ui.label(RichText::new(tab.subtitle()).font(fid(th, 12.0)).color(th.muted));
             });
+        };
+        let paused = self.state.paused.load(Ordering::Relaxed);
+        let is_live = self.live.is_some();
 
-            if self.tab.has_range() {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if let Some(r) = segmented_control(ui, &th, "global_range", &Range::ITEMS, self.range) {
-                        self.range = r;
-                        self.refresh();
-                    }
-                });
-            }
-        });
+        if stack_range {
+            render_title(ui, &th, self.tab, paused, is_live);
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                if let Some(r) = segmented_control(ui, &th, "global_range", &Range::ITEMS, self.range) {
+                    self.range = r;
+                    self.refresh();
+                }
+            });
+        } else {
+            ui.horizontal(|ui| {
+                render_title(ui, &th, self.tab, paused, is_live);
+                if self.tab.has_range() {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if let Some(r) = segmented_control(ui, &th, "global_range", &Range::ITEMS, self.range) {
+                            self.range = r;
+                            self.refresh();
+                        }
+                    });
+                }
+            });
+        }
         ui.add_space(th.gap());
     }
 
@@ -2004,10 +2079,13 @@ fn sidebar_nav_item(ui: &mut Ui, th: &Theme, idx: usize, tab: Tab, selected: boo
     p.text(pos2(rect.left() + 36.0, rect.center().y), Align2::LEFT_CENTER, tab.title(), fid(th, 13.5), text_col);
 
     if let Some(n) = count.filter(|&c| c > 0) {
-        let gal = p.layout_no_wrap(n.to_string(), fid(th, 10.0), if selected { th.accent } else { th.muted });
-        let br = Rect::from_min_size(pos2(rect.right() - gal.size().x - 16.0, rect.center().y - 8.5), vec2(gal.size().x + 10.0, 17.0));
-        p.rect_filled(br, Rounding::same(99.0), if selected { with_alpha(th.accent, 0.18) } else { th.cell() });
-        p.galley(br.center() - gal.size() * 0.5, gal, if selected { th.accent } else { th.muted });
+        let badge_bg = if selected { th.accent } else { with_alpha(th.text, 0.10) };
+        let badge_fg = if selected { contrast(th.accent) } else { mix(th.muted, th.text, 0.65) };
+        let gal = p.layout_no_wrap(n.to_string(), fid(th, 10.0), badge_fg);
+        let bw = (gal.size().x + 10.0).max(18.0);
+        let br = Rect::from_min_size(pos2(rect.right() - bw - 8.0, rect.center().y - 8.5), vec2(bw, 17.0));
+        p.rect_filled(br, Rounding::same(99.0), badge_bg);
+        p.galley(br.center() - gal.size() * 0.5, gal, badge_fg);
     }
     resp.clicked()
 }

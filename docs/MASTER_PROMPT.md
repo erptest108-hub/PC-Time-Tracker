@@ -1,20 +1,20 @@
-# Master Prompt v11 — PC Time Tracker Responsive, Visual & Release Audit (Rust + egui 0.29 + Supabase)
+# Master Prompt v12 — PC Time Tracker Production Polish & Release Gate (Rust + egui 0.29 + Supabase)
 
 ## 0. Session Brief
-- **Goal:** Ship a zero-warning, multi-aspect-ratio polished v2.0.0 release.
+- **Goal:** Deliver a flagship-quality, zero-warning, multi-aspect-ratio polished v2.0.0 release.
 - **Verification claim:** compiled | ran | owner-verified | not verified
 
 ## 1. Viewport & Aspect-Ratio Matrix
-- **Ultrawide (2560x1080):** Cap max readable widths so cards/timelines never sprawl.
-- **Standard (1920x1080, 1440x900):** Crisp multi-column balance, zero bottom clipping.
-- **Compact (1280x720, 1024x768):** Wrapping toolbars, scrollable nav, clean grid column scaling.
-- **Split / Minimum (960x1040, min 820x560):** Zero single-char vertical wrapping, clamped scrollable modals, single-pane fallback for Chat/Friends inspectors below width threshold.
+- **Ultrawide (2560x1080):** Cap readable line widths; scale game case cards gracefully without sprawling voids.
+- **Standard (1920x1080, 1440x900):** Balanced hero composition, crisp footer rhythm, zero clipped bottom rows.
+- **Compact (1280x720, 1024x768):** Wrapping toolbars, scrollable nav above compact footer, dynamic recent chips.
+- **Split / Minimum (960x1040, min 720x500):** Zero vertical char wrapping, clamped scrollable modals, bounded composer height, clean narrow chat rails.
 
-## 2. Non-Negotiable Architecture Rules
-1. **No fragile `horizontal` + `right_to_left` squeezing:** Multi-control toolbars, sub-tab strips, and banners must use `horizontal_wrapped` with consistent spacing; reset `item_spacing` inside every child container.
-2. **Never leak `Layout::bottom_up` into cards:** Always force `Layout::top_down` inside cards rendered in bottom-up containers and wrap nav lists in `ScrollArea::vertical()`.
-3. **Viewport-safe bounds everywhere:** Clamp modal widths to `screen_rect().width() - 32.0`, scroll modal bodies inside `screen_rect().height() - 130.0`, bound multi-line composer height, and enforce `with_min_inner_size` in `main.rs`.
-4. **One Theme, zero hardcoded clashing colors:** No raw `BLURPLE`, navy constants, or `#000000` boxes; drive all surfaces, pills, banners, and bars from `Theme` + `src/ui_kit.rs` (WCAG AA >= 4.5:1).
-5. **Honest labels & unified durations:** Use `fmt_hm_nice` (`5h 48m`) everywhere; clearly distinguish `LOCAL` vs `SYNCED` totals and `HIDDEN` (privacy off) vs `OFFLINE` (away).
-6. **Thread, cache & secret safety:** Never hold a `MutexGuard` across RPCs; keep per-conversation cache + generation counters + optimistic retry; zero secrets committed or printed.
-7. **Release Gate:** 0 compiler warnings, all unit tests passing, secret scan clean, release exe smoke-tested across 16:9 + 4:3 + split-screen before tagging.
+## 2. Production UI/UX Rules
+1. **No `Layout::bottom_up` around `Frame`/`card_styled`:** Always pin footers using `top_down` layout with a measured push spacer so cards hug their content with zero dead vertical space.
+2. **Hero & card composition:** Anchor titles and stats next to artwork (never float a title alone in a wide empty gap); use soft multi-stop/vignette accents instead of hard concentric circles.
+3. **Zero premature truncation:** Let `RECENTLY PLAYED` chips and list names expand into available horizontal space before ellipsizing.
+4. **WCAG AA >= 4.5:1 everywhere:** Verify contrast on active nav count pills, `Merged (N)` controls, secondary range tabs, and cover-card metadata over wallpapers.
+5. **Crisp microcopy & unified controls:** Full-width footer primary button (`Pause`/`Resume`), compact clickable status pill (`Hidden`/`Live`), uniform toolbar heights/radii, `20h ago` (never `Last 20h ago`), and `fmt_hm_nice` (`5h 48m`) everywhere.
+6. **One Theme, honest data:** Drive all chrome from `Theme` + `src/ui_kit.rs`; distinguish `LOCAL` vs `SYNCED` totals and `HIDDEN` vs `OFFLINE`.
+7. **Safety & Release Gate:** Never hold a `MutexGuard` across RPCs; 0 compiler warnings, all unit tests passing, clean redacted secret scan, backup before DB edits, and release exe smoke test across wide + split-screen before tagging.

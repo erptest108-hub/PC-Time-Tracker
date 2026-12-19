@@ -997,20 +997,28 @@ fn hero_spotlight(
         .show(ui, |ui| {
             let full_rect = ui.max_rect().expand2(vec2(14.0, 12.0));
             let bp = ui.painter_at(full_rect);
-            paint_soft_orb(
-                &bp,
-                pos2(full_rect.left() + full_rect.width() * 0.18, full_rect.center().y),
-                full_rect.width() * 0.28,
-                tint,
-                if pal.is_light { 24.0 } else { 42.0 },
-            );
-            paint_soft_orb(
-                &bp,
-                pos2(full_rect.right() - full_rect.width() * 0.14, full_rect.top() + 14.0),
-                full_rect.width() * 0.22,
-                pal.accent_alt,
-                if pal.is_light { 16.0 } else { 26.0 },
-            );
+            let g_rect = full_rect.shrink(1.5);
+            let mut left_wash = egui::Mesh::default();
+            let c_l = with_alpha(tint, if pal.is_light { 0.10 } else { 0.16 });
+            let mid_x = g_rect.left() + g_rect.width() * 0.55;
+            left_wash.colored_vertex(g_rect.left_top(), c_l);
+            left_wash.colored_vertex(pos2(mid_x, g_rect.top()), Color32::TRANSPARENT);
+            left_wash.colored_vertex(pos2(mid_x, g_rect.bottom()), Color32::TRANSPARENT);
+            left_wash.colored_vertex(g_rect.left_bottom(), c_l);
+            left_wash.add_triangle(0, 1, 2);
+            left_wash.add_triangle(0, 2, 3);
+            bp.add(egui::Shape::mesh(left_wash));
+
+            let mut right_wash = egui::Mesh::default();
+            let c_r = with_alpha(pal.accent_alt, if pal.is_light { 0.05 } else { 0.09 });
+            let rx = g_rect.right() - g_rect.width() * 0.42;
+            right_wash.colored_vertex(pos2(rx, g_rect.top()), Color32::TRANSPARENT);
+            right_wash.colored_vertex(g_rect.right_top(), c_r);
+            right_wash.colored_vertex(g_rect.right_bottom(), Color32::TRANSPARENT);
+            right_wash.colored_vertex(pos2(rx, g_rect.bottom()), Color32::TRANSPARENT);
+            right_wash.add_triangle(0, 1, 2);
+            right_wash.add_triangle(0, 2, 3);
+            bp.add(egui::Shape::mesh(right_wash));
 
             ui.horizontal(|ui| {
                 let (thumb, _) = ui.allocate_exact_size(vec2(60.0, 84.0), Sense::click());
@@ -1037,25 +1045,35 @@ fn hero_spotlight(
                         }
                     });
                     ui.add_space(2.0);
-                    let title_w = (ui.available_width() - 180.0).max(120.0);
-                    ui.add_sized(
-                        [title_w, pal.geom(24.0)],
-                        egui::Label::new(RichText::new(&r.name).font(pal.fid(19.0)).strong().color(pal.text)).truncate(),
+                    let title_w = (ui.available_width() - 190.0).max(120.0);
+                    ui.allocate_ui_with_layout(
+                        vec2(title_w, pal.geom(26.0)),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.add(egui::Label::new(RichText::new(&r.name).font(pal.fid(20.0)).strong().color(pal.text)).truncate());
+                        },
                     );
-                    ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
-                        ui.label(RichText::new(fmt_dur(r.seconds)).font(pal.fid(12.0)).strong().color(pal.text));
-                        ui.label(RichText::new(plural(r.sessions, "session")).font(pal.fid(11.5)).color(pal.muted));
-                        if !is_live && r.last_ts > 0 {
-                            ui.label(RichText::new(format!("Last {}", ago(r.last_ts))).font(pal.fid(11.5)).color(pal.muted));
-                        }
-                        if total_game_secs > 0 && r.seconds > 0 {
-                            let share = (r.seconds as f32 / total_game_secs as f32 * 100.0).round() as i32;
-                            if share > 0 {
-                                ui.label(RichText::new(format!("{share}% of library")).font(pal.fid(11.5)).color(pal.muted));
+                    ui.add_space(3.0);
+                    let meta_col = mix(pal.muted, pal.text, 0.22);
+                    let sep_col = with_alpha(pal.muted, 0.55);
+                    ui.allocate_ui(vec2(title_w, 0.0), |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(6.0, 3.0);
+                            ui.label(RichText::new(fmt_dur(r.seconds)).font(pal.fid(12.0)).strong().color(pal.text));
+                            ui.label(RichText::new("\u{00b7}").font(pal.fid(12.0)).color(sep_col));
+                            ui.label(RichText::new(plural(r.sessions, "session")).font(pal.fid(11.5)).color(meta_col));
+                            if !is_live && r.last_ts > 0 {
+                                ui.label(RichText::new("\u{00b7}").font(pal.fid(12.0)).color(sep_col));
+                                ui.label(RichText::new(ago(r.last_ts)).font(pal.fid(11.5)).color(meta_col));
                             }
-                        }
+                            if total_game_secs > 0 && r.seconds > 0 {
+                                let share = (r.seconds as f32 / total_game_secs as f32 * 100.0).round() as i32;
+                                if share > 0 {
+                                    ui.label(RichText::new("\u{00b7}").font(pal.fid(12.0)).color(sep_col));
+                                    ui.label(RichText::new(format!("{share}% of library")).font(pal.fid(11.5)).color(meta_col));
+                                }
+                            }
+                        });
                     });
                     if r.target_secs > 0 {
                         ui.add_space(6.0);
@@ -1137,7 +1155,9 @@ fn recent_strip(
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 for r in recent {
-                    let (tile, resp) = ui.allocate_exact_size(vec2(204.0, 52.0), Sense::click());
+                    let title_gal = ui.painter().layout_no_wrap(r.name.clone(), pal.fid(12.2), pal.text);
+                    let chip_w = (title_gal.size().x + 58.0).clamp(204.0, 300.0);
+                    let (tile, resp) = ui.allocate_exact_size(vec2(chip_w, 52.0), Sense::click());
                     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
                     let is_sel = selected_id == Some(r.id);
                     let bg = if resp.hovered() { pal.card_hover } else { pal.card };
@@ -1160,14 +1180,14 @@ fn recent_strip(
                     p.text(
                         pos2(text_clip.left(), tile.top() + 18.0),
                         Align2::LEFT_CENTER,
-                        truncate(&r.name, 20),
+                        truncate(&r.name, 34),
                         pal.fid(12.2),
                         pal.text,
                     );
                     p.text(
                         pos2(text_clip.left(), tile.top() + 35.0),
                         Align2::LEFT_CENTER,
-                        format!("{}  |  {}", fmt_dur(r.seconds), ago(r.last_ts)),
+                        format!("{}  \u{00b7}  {}", fmt_dur(r.seconds), ago(r.last_ts)),
                         pal.fid(10.8),
                         pal.muted,
                     );
@@ -1512,9 +1532,9 @@ fn collector_shelf(
     actions: &mut Vec<Action>,
 ) {
     let gap = 14.0_f32;
-    let target_w = 136.0_f32;
+    let target_w = if avail_w >= 960.0 { 164.0_f32 } else { 142.0_f32 };
     let per_row = ((avail_w + gap) / (target_w + gap)).floor().max(1.0) as usize;
-    let case_w = ((avail_w - gap * (per_row as f32 - 1.0) - 1.0) / per_row as f32).clamp(112.0, 172.0);
+    let case_w = ((avail_w - gap * (per_row as f32 - 1.0) - 1.0) / per_row as f32).clamp(118.0, 206.0);
     let case_h = case_w * 1.44;
 
     for shelf_row in list.chunks(per_row) {
