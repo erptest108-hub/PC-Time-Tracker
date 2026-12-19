@@ -64,3 +64,16 @@ pub fn start_watchdog() {
         }
     });
 }
+
+/// Appends one timestamped line to %APPDATA%\\PCTimeTracker\\diag.log. Used to diagnose the
+/// overlay shortcut and launch targets. Never called per frame.
+pub fn note(msg: &str) {
+    let p = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("PCTimeTracker")
+        .join("diag.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+        let _ = writeln!(f, "{} {}", chrono::Local::now().format("%H:%M:%S"), msg);
+    }
+}

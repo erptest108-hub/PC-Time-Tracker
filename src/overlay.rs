@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use chrono::Local;
+use chrono::{Duration as CDur, Local};
 use eframe::egui::{
     self, Align, Align2, Color32, CursorIcon, FontId, Id, Layout, Margin, Pos2, Rect, RichText,
     Rounding, Sense, Stroke, Ui, ViewportBuilder, ViewportCommand, ViewportId, pos2, vec2,
@@ -244,7 +244,6 @@ pub fn start(db: &Db, ctx: egui::Context) {
     std::thread::spawn(hotkey_loop);
 }
 
-// VERIFY: Match the exact call signature at `src/app.rs:1556` and `:1616`.
 pub fn tick(app: &mut App, ctx: &egui::Context) {
     let toast_active = LAUNCH_TOAST_UNTIL
         .lock()
@@ -352,6 +351,7 @@ fn register_current_hotkey() -> bool {
         let _ = UnregisterHotKey(HWND::default(), 1);
         let ok = RegisterHotKey(HWND::default(), 1, HOT_KEY_MODIFIERS(mods) | MOD_NOREPEAT, vk).is_ok();
         HOTKEY_FAILED.store(!ok, Relaxed);
+        crate::perf::note(&format!("overlay: shortcut mods={mods} vk={vk:#x} registered={ok}"));
         ok
     }
 }
@@ -369,6 +369,7 @@ fn hotkey_loop() {
         unsafe {
             while PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
                 if msg.message == WM_HOTKEY && msg.wParam.0 == 1 {
+                    crate::perf::note("overlay: shortcut pressed");
                     toggle();
                 } else {
                     let _ = TranslateMessage(&msg);
@@ -453,29 +454,54 @@ fn cursor_near(rect: Rect, ppp: f32) -> bool {
 
 // ------------------------------------------------------------ Data Gather
 
-// VERIFY: Wire `th`, `app_id`, `name`, `cover`, `icon`, `note`, `start`,
-// `is_live_now`, `is_game`, `today`, `games`, `week`, and `limit_min`
-// to the exact field/method names on your `App`, `TrackerState`, and `Db`.
+/// Reads the live state of the app: the running program, today's totals, the last seven days,
+/// and the limits. Called every time the overlay draws, so it stays current.
 fn gather(app: &App) -> Snap {
-    let paused = app.state.paused.load(Relaxed);
+    let now = Local::now();
+    let (games_secs, apps_secs) = app
+        .days
+        .get(&now.format("%Y-%m-%d").to_string())
+        .copied()
+        .unwrap_or((0, 0));
+
+    let live = app.live.clone();
+    let row = live.as_ref().and_then(|l| app.rows.iter().find(|r| r.key == l.key));
+
+    let week: Vec<(String, i64)> = (0..7i64)
+        .rev()
+        .map(|i| {
+            let d = now.date_naive() - CDur::days(i);
+            let total = app
+                .days
+                .get(&d.format("%Y-%m-%d").to_string())
+                .map(|(g, a)| g + a)
+                .unwrap_or(0);
+            (d.format("%a").to_string(), total)
+        })
+        .collect();
+
     Snap {
         th: app.theme.clone(),
-        animate: true,
+        animate: app.lib.fx.animate,
         chameleon: false,
-        app_id: None,
-        name: None,
-        cover: None,
-        icon: None,
-        note: String::new(),
-        start: None,
-        is_live_now: false,
-        is_game: false,
-        today: 0,
-        games: 0,
-        week: Vec::new(),
-        limit_min: 0,
+        app_id: row.map(|r| r.id),
+        name: row.map(|r| r.name.clone()),
+        cover: row
+            .and_then(|r| media::cover_path(&app.data_dir, r.id))
+            .map(|p| p.to_string_lossy().to_string()),
+        icon: row
+            .map(|r| media::icon_path(&app.data_dir, r.id).to_string_lossy().to_string())
+            .filter(|p| std::path::Path::new(p).exists()),
+        note: row.map(|r| r.note.clone()).unwrap_or_default(),
+        start: live.as_ref().map(|l| l.start),
+        is_live_now: live.is_some(),
+        is_game: row.map(|r| r.category == "game").unwrap_or(false),
+        today: games_secs + apps_secs,
+        games: games_secs,
+        week,
+        limit_min: app.cfg.game_limit_min as u32,
         goal_min: GOAL_MIN.load(Relaxed),
-        paused,
+        paused: app.state.paused.load(Relaxed),
         wid: WIDGETS.load(Relaxed),
     }
 }
